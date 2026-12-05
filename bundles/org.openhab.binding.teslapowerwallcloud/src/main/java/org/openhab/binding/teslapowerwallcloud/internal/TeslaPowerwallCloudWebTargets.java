@@ -18,10 +18,10 @@ import java.util.concurrent.TimeoutException;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
+import org.eclipse.jetty.client.ContentResponse;
 import org.eclipse.jetty.client.HttpClient;
-import org.eclipse.jetty.client.api.ContentResponse;
-import org.eclipse.jetty.client.api.Request;
-import org.eclipse.jetty.client.util.StringContentProvider;
+import org.eclipse.jetty.client.Request;
+import org.eclipse.jetty.client.StringRequestContent;
 import org.eclipse.jetty.http.HttpHeader;
 import org.openhab.binding.teslapowerwallcloud.internal.api.LiveStatus;
 import org.openhab.binding.teslapowerwallcloud.internal.api.SiteInfo;
@@ -154,17 +154,18 @@ public class TeslaPowerwallCloudWebTargets {
         try {
             Request request = httpClient.newRequest(uri).method(httpMethod).timeout(TIMEOUT_MS, TimeUnit.MILLISECONDS);
 
-            // Only add Auth header if it's provided (helps when generating the access token)
-            if (!accessToken.isEmpty()) {
-                request.header(HttpHeader.AUTHORIZATION, "Bearer " + accessToken);
-            }
+            request.headers(headers -> {
+                // Only add Auth header if it's provided (helps when generating the access token)
+                if (!accessToken.isEmpty()) {
+                    headers.put(HttpHeader.AUTHORIZATION, "Bearer " + accessToken);
+                }
+                if (payload == null || contentType == null) {
+                    headers.put(HttpHeader.CONTENT_TYPE, "application/json");
+                }
+            });
 
-            // Use StringContentProvider and .content() for the payload
             if (payload != null && contentType != null) {
-                request.content(new StringContentProvider(payload));
-                request.header(HttpHeader.CONTENT_TYPE, contentType);
-            } else {
-                request.header(HttpHeader.CONTENT_TYPE, "application/json");
+                request.body(new StringRequestContent(contentType, payload));
             }
 
             ContentResponse response = request.send();
