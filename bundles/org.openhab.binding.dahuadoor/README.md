@@ -262,13 +262,12 @@ Intercom operation is implemented with WebRTC via the `go2rtc` binary.
 It converts the Dahua RTP audio/video stream into browser-compatible WebRTC. The audio stream is transcoded using `ffmpeg`. Hence both tools are needed.
 When `enableWebRTC=true`, the binding starts go2rtc (and the ffmpeg backchannel pipeline) during thing initialization. Furthermore, when `enableSip=true` the binding registers itself at the VTO similar to a VTH device. Create one or more SIP terminals in the VTO menu (type `public`) for the number of parallel connections you expect (for example `9901#2`, `9901#3`, `9901#4`), then list those accounts in `sipExtension` as a comma-separated list. Use the matching `sipPassword` (single password for all accounts).
 You can try Dahua's default password for initial testing, but do not use it in production. Consult your VTO manual for setup details.
-Note that you need to run openHAB behind an HTTPS reverse proxy; otherwise browsers will refuse WebRTC connections. See the [openHAB reverse proxy guide](https://www.openhab.org/docs/installation/security.html#running-openhab-behind-a-reverse-proxy).
+Note that you need to run openHAB behind an HTTPS reverse proxy; otherwise browsers will refuse WebRTC connections. See the [openHAB reverse proxy guide](/docs/installation/security.html#running-openhab-behind-a-reverse-proxy).
 
 ### Intercom notes
 
-When `enableWebRTC=true` and `enableSip=true` with at least one `sipExtension`, the binding adjusts the VTO audio
-setting to G.711A / 8 kHz after each successful SIP registration. The device resets this on reboot, so the binding
-applies it again.
+When `enableWebRTC=true` and `enableSip=true` with at least one `sipExtension`, the WebRTC video comes from the RTSP stream and the door audio from the SIP call.
+The door audio is therefore only available after the call has been answered.
 WebRTC starts when the thing initializes and keeps its ports in use while the thing is online.
 
 ### Tool installation

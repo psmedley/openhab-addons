@@ -134,7 +134,7 @@ If you use the marketplace version of this Add-on, it is necessary to use the co
 
 ### Console
 
-The [openHAB Console](https://www.openhab.org/docs/administration/console.html) provides access to additional features of these Add-on.
+The [openHAB Console](/docs/administration/console.html) provides access to additional features of these Add-on.
 
 1. `pythonscripting info` is showing you additional data like version numbers, activated features and used path locations<br/><br/>![Pythonscripting info](doc/console_pythonscripting_info.png)
 
@@ -150,7 +150,7 @@ The [openHAB Console](https://www.openhab.org/docs/administration/console.html) 
 
 VEnv based python runtimes are optional, but needed to provide support for additional modules via 'pip' and for native modules. To activate this feature, simply follow the steps below.
 
-1. Login into [openHAB console](https://www.openhab.org/docs/administration/console.html) and check your current pythonscripting environment by calling `pythonscripting info`<br/><br/>Important values are:
+1. Login into [openHAB console](/docs/administration/console.html) and check your current pythonscripting environment by calling `pythonscripting info`<br/><br/>Important values are:
 
 - `GraalVM version: 25.0.1`
 - `VEnv path: /openhab/userdata/cache/org.openhab.automation.pythonscripting/venv`<br/><br/>![Add-on informations](doc/venv_info.png)
@@ -204,7 +204,7 @@ As first, you must enable [VEnv](#enabling-venv). After this is enabled, you can
 
 ### Enable Python Autocompletion
 
-Before you can enable autocompletion, you must generate the required type hint stub files. Login into [openHAB console](https://www.openhab.org/docs/administration/console.html) and run
+Before you can enable autocompletion, you must generate the required type hint stub files. Login into [openHAB console](/docs/administration/console.html) and run
 
 ```shell
 pythonscripting typing
@@ -219,6 +219,18 @@ The files are stored in the folder `/openhab/conf/automation/python/typings/`.
 As a final step, the folders `/openhab/conf/automation/python/libs/` and `/openhab>/conf/automation/python/typings/` must be added as "extraPaths" in your IDE.
 
 ![Pythonscripting autocompletion](doc/ide_autocompletion.png)
+
+#### Autocompletion on dynamic results with custom type hints
+
+Typings are not working on methods with an dynamic result types like `Registry.getItemState`. To force a specific expected result type, you can annotate the variable like below.
+
+```python
+from org.openhab.core.library.types import DecimalType
+
+item: DecimalType = Registry.getItemState("TestNumberItem")
+```
+
+![Pythonscripting autocompletion](doc/ide_autocompletion_custom.png)
 
 ## Typical log errors
 
@@ -279,4 +291,10 @@ You should also check your logs for a message related to the helper lib deployme
 
 ## Limitations
 
-- GraalPy can't handle arguments in constructors of Java objects. Means you can't instantiate a Java object in Python with a parameter. <https://github.com/oracle/graalpython/issues/367>
+### Avoid using datetime.strptime
+
+You should avoid using `datetime.strptime` because there is a bug in GraalPy associated with it. Once this function is used, it can change the JVM-wide default time zone for the whole openHAB process until it is reset or openHAB is restarted.
+
+### Constructors of Java objects
+
+GraalPy can't handle arguments in constructors of Java objects. Means you can't instantiate a Java object in Python with a parameter. <https://github.com/oracle/graalpython/issues/367>

@@ -330,13 +330,13 @@ public class JdbcConfiguration {
                         warn += "\tHSQLDB:    version >= 2.7.4 from              https://mvnrepository.com/artifact/org.hsqldb/hsqldb\n";
                         break;
                     case "mariadb":
-                        warn += "\tMariaDB:   version >= 3.5.8 from              https://mvnrepository.com/artifact/org.mariadb.jdbc/mariadb-java-client\n";
+                        warn += "\tMariaDB:   version >= 3.5.11 from             https://mvnrepository.com/artifact/org.mariadb.jdbc/mariadb-java-client\n";
                         break;
                     case "mysql":
                         warn += "\tMySQL:     version >= 9.7.0 from              https://mvnrepository.com/artifact/com.mysql/mysql-connector-j\n";
                         break;
                     case "postgresql":
-                        warn += "\tPostgreSQL:version >= 42.7.11 from             https://mvnrepository.com/artifact/org.postgresql/postgresql\n";
+                        warn += "\tPostgreSQL:version >= 42.7.12 from             https://mvnrepository.com/artifact/org.postgresql/postgresql\n";
                         break;
                     case "sqlite":
                         warn += "\tSQLite:    version >= 3.53.1.0 from           https://mvnrepository.com/artifact/org.xerial/sqlite-jdbc\n";
@@ -422,11 +422,14 @@ public class JdbcConfiguration {
 
     public void setDbConnected(boolean dbConnected) {
         logger.debug("JDBC::setDbConnected {}", dbConnected);
-        // Initializing step, after db is connected.
-        // Initialize sqlTypes, depending on DB version for example
-        dBDAO.initAfterFirstDbConnection();
-        // Running once again to prior external configured SqlTypes!
-        setSqlTypes();
+        if (dbConnected) {
+            // Initializing step, after db is connected. It reads the database metadata, so it must not run after the
+            // connection pool was released.
+            // Initialize sqlTypes, depending on DB version for example
+            dBDAO.initAfterFirstDbConnection();
+            // Running once again to prior external configured SqlTypes!
+            setSqlTypes();
+        }
         this.dbConnected = dbConnected;
     }
 

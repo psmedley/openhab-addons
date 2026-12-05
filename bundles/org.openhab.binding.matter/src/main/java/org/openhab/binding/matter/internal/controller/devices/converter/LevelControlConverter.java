@@ -52,29 +52,25 @@ public class LevelControlConverter extends GenericConverter<LevelControlCluster>
 
     private PercentType lastLevel = new PercentType(0);
     private OnOffType lastOnOff = OnOffType.OFF;
-    private Integer onTransitionTime = 0;
-    private Integer offTransitionTime = 0;
-    private Integer defaultMoveRate = 0;
+    // Null falls back to OnOffTransitionTime
+    private volatile @Nullable Integer onTransitionTime;
+    private volatile @Nullable Integer offTransitionTime;
+    private final int minLevel;
+    private final LevelTransition transition;
 
     public LevelControlConverter(LevelControlCluster cluster, MatterBaseThingHandler handler, int endpointNumber,
             String labelPrefix) {
         super(cluster, handler, endpointNumber, labelPrefix);
 
-        if (cluster.onTransitionTime != null) {
-            onTransitionTime = cluster.onTransitionTime;
-        } else if (cluster.onOffTransitionTime != null) {
-            onTransitionTime = cluster.onOffTransitionTime;
-        }
+        // only the Lighting feature reserves level 0, everything else may be driven all the way down
+        minLevel = cluster.featureMap.lighting ? 1 : 0;
+        onTransitionTime = cluster.onTransitionTime;
+        offTransitionTime = cluster.offTransitionTime;
+        transition = new LevelTransition(handler, endpointNumber, CHANNEL_ID_LEVEL_LEVEL);
+    }
 
-        if (cluster.offTransitionTime != null) {
-            offTransitionTime = cluster.offTransitionTime;
-        } else if (cluster.onOffTransitionTime != null) {
-            offTransitionTime = cluster.onOffTransitionTime;
-        }
-
-        if (cluster.defaultMoveRate != null) {
-            defaultMoveRate = cluster.defaultMoveRate;
-        }
+    LevelTransition transition() {
+        return transition;
     }
 
     @Override
@@ -93,10 +89,14 @@ public class LevelControlConverter extends GenericConverter<LevelControlCluster>
                 ClusterCommand onOffCommand = onOffType == OnOffType.ON ? OnOffCluster.on() : OnOffCluster.off();
                 handler.sendClusterCommand(endpointNumber, OnOffCluster.CLUSTER_NAME, onOffCommand);
             } else {
-                ClusterCommand levelCommand = LevelControlCluster.moveToLevelWithOnOff(
-                        onOffType == OnOffType.OFF ? 0 : 100,
-                        onOffType == OnOffType.OFF ? offTransitionTime : onTransitionTime, initializingCluster.options,
-                        initializingCluster.options);
+                boolean off = onOffType == OnOffType.OFF;
+                Integer transitionTime = transition.channelTransitionTime(channelUID);
+                if (transitionTime == null) {
+                    transitionTime = off ? offTransitionTime : onTransitionTime;
+                }
+                ClusterCommand levelCommand = LevelTransition.moveToLevelWithOnOff(
+                        ValueUtils.percentToLevel(off ? PercentType.ZERO : PercentType.HUNDRED, minLevel),
+                        transitionTime, initializingCluster.options);
                 handler.sendClusterCommand(endpointNumber, LevelControlCluster.CLUSTER_NAME, levelCommand);
             }
         } else if (command instanceof PercentType percentType) {
@@ -104,8 +104,8 @@ public class LevelControlConverter extends GenericConverter<LevelControlCluster>
             if (percentType.equals(PercentType.ZERO) && initializingCluster.featureMap.lighting) {
                 handler.sendClusterCommand(endpointNumber, OnOffCluster.CLUSTER_NAME, OnOffCluster.off());
             } else {
-                ClusterCommand levelCommand = LevelControlCluster.moveToLevelWithOnOff(
-                        ValueUtils.percentToLevel(percentType), defaultMoveRate, initializingCluster.options,
+                ClusterCommand levelCommand = LevelTransition.moveToLevelWithOnOff(
+                        ValueUtils.percentToLevel(percentType, minLevel), transition.channelTransitionTime(channelUID),
                         initializingCluster.options);
                 handler.sendClusterCommand(endpointNumber, LevelControlCluster.CLUSTER_NAME, levelCommand);
             }
@@ -119,7 +119,7 @@ public class LevelControlConverter extends GenericConverter<LevelControlCluster>
             case LevelControlCluster.ATTRIBUTE_CURRENT_LEVEL:
                 clearUpdateTimer();
                 Integer numberValue = message.value instanceof Number number ? number.intValue() : 0;
-                lastLevel = ValueUtils.levelToPercent(numberValue);
+                lastLevel = toPercent(numberValue);
                 logger.debug("currentLevel {}", lastLevel);
                 if (lastOnOff == OnOffType.ON) {
                     updateState(CHANNEL_ID_LEVEL_LEVEL, lastLevel);
@@ -142,8 +142,22 @@ public class LevelControlConverter extends GenericConverter<LevelControlCluster>
 
                 }
                 break;
+            case LevelControlCluster.ATTRIBUTE_ON_OFF_TRANSITION_TIME:
+                transition.onEvent(message);
+                break;
+            case LevelControlCluster.ATTRIBUTE_ON_TRANSITION_TIME:
+                onTransitionTime = message.value instanceof Number number ? number.intValue() : null;
+                break;
+            case LevelControlCluster.ATTRIBUTE_OFF_TRANSITION_TIME:
+                offTransitionTime = message.value instanceof Number number ? number.intValue() : null;
+                break;
         }
         super.onEvent(message);
+    }
+
+    @Override
+    public void handleChannelConfigurationUpdate() {
+        transition.applyConfiguredDefault();
     }
 
     @Override
@@ -153,9 +167,15 @@ public class LevelControlConverter extends GenericConverter<LevelControlCluster>
     }
 
     public void initState(boolean onOff) {
+        transition.initialize(initializingCluster);
         lastOnOff = OnOffType.from(onOff);
-        lastLevel = ValueUtils.levelToPercent(initializingCluster.currentLevel);
+        lastLevel = toPercent(initializingCluster.currentLevel);
         updateState(CHANNEL_ID_LEVEL_LEVEL, onOff ? lastLevel : OnOffType.OFF);
+    }
+
+    private PercentType toPercent(int level) {
+        return initializingCluster.featureMap.lighting ? ValueUtils.levelToPercentWhenOn(level)
+                : ValueUtils.levelToPercent(level, minLevel);
     }
 
     private void clearUpdateTimer() {

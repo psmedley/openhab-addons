@@ -14,13 +14,19 @@ package org.openhab.binding.remehaheating.internal;
 
 import static org.openhab.binding.remehaheating.internal.RemehaHeatingBindingConstants.*;
 
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+
+import javax.measure.Quantity;
+import javax.measure.Unit;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 import org.eclipse.jetty.client.HttpClient;
 import org.openhab.binding.remehaheating.internal.api.RemehaApiClient;
+import org.openhab.core.library.types.DateTimeType;
 import org.openhab.core.library.types.DecimalType;
 import org.openhab.core.library.types.OnOffType;
 import org.openhab.core.library.types.QuantityType;
@@ -34,18 +40,22 @@ import org.openhab.core.thing.ThingStatusDetail;
 import org.openhab.core.thing.binding.BaseThingHandler;
 import org.openhab.core.types.Command;
 import org.openhab.core.types.RefreshType;
+import org.openhab.core.types.State;
+import org.openhab.core.types.UnDefType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 
 /**
  * The {@link RemehaHeatingHandler} handles communication with Remeha Home heating systems.
- * 
+ *
  * This handler manages the connection to the Remeha API, authenticates using OAuth2 PKCE flow,
  * and provides access to heating system data including temperatures, water pressure, and DHW controls.
- * 
+ *
  * Supported features:
  * - Room and outdoor temperature monitoring
  * - Target temperature control
@@ -53,16 +63,22 @@ import com.google.gson.JsonObject;
  * - DHW mode control (anti-frost, schedule, continuous-comfort)
  * - Water pressure monitoring
  * - System status monitoring
+ * - Heating curve monitoring (slope, base setpoint, maximum flow temperature)
  *
  * @author Michael Fraedrich - Initial contribution
+ * @author Michael Fraedrich - Added heating curve and additional read-only dashboard channels
  */
 @NonNullByDefault
 public class RemehaHeatingHandler extends BaseThingHandler {
+
+    private static final Instant NOT_SET_TIMESTAMP = Instant.parse("0002-01-01T00:00:00Z");
 
     private final Logger logger = LoggerFactory.getLogger(RemehaHeatingHandler.class);
     private final HttpClient httpClient;
     private @Nullable RemehaApiClient apiClient;
     private @Nullable ScheduledFuture<?> refreshJob;
+    private @Nullable String cachedClimateZoneId;
+    private @Nullable String cachedHotWaterZoneId;
 
     public RemehaHeatingHandler(Thing thing, HttpClient httpClient) {
         super(thing);
@@ -71,11 +87,11 @@ public class RemehaHeatingHandler extends BaseThingHandler {
 
     /**
      * Handles commands sent to the binding channels.
-     * 
+     *
      * Supported commands:
      * - RefreshType: Updates all channel states from API
-     * - DecimalType on targetTemperature: Sets new target room temperature
-     * - StringType on dhwMode: Changes DHW mode (anti-frost/schedule/continuous-comfort)
+     * - QuantityType/DecimalType on target-temperature: Sets new target room temperature
+     * - StringType on dhw-mode: Changes DHW mode (anti-frost/schedule/continuous-comfort)
      */
     @Override
     public void handleCommand(ChannelUID channelUID, Command command) {
@@ -108,8 +124,7 @@ public class RemehaHeatingHandler extends BaseThingHandler {
             int refreshInterval = config.refreshInterval;
 
             if (email.isBlank() || password.isBlank()) {
-                updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_ERROR,
-                        "@text/offline.conf-error-no-credentials");
+                updateStatus(ThingStatusDetail.CONFIGURATION_ERROR, "@text/offline.conf-error-no-credentials");
                 return;
             }
 
@@ -119,8 +134,7 @@ public class RemehaHeatingHandler extends BaseThingHandler {
             scheduler.execute(() -> authenticateAndStart(email, password, refreshInterval));
         } catch (IllegalArgumentException e) {
             logger.debug("Invalid configuration", e);
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_ERROR,
-                    "@text/offline.conf-error-invalid-config");
+            updateStatus(ThingStatusDetail.CONFIGURATION_ERROR, "@text/offline.conf-error-invalid-config");
         }
     }
 
@@ -131,24 +145,24 @@ public class RemehaHeatingHandler extends BaseThingHandler {
                 updateStatus(ThingStatus.ONLINE);
                 startRefreshJob(refreshInterval > 0 ? refreshInterval : 60);
             } else {
-                updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR,
-                        "@text/offline.comm-error-authentication-failed");
+                updateStatus(ThingStatusDetail.COMMUNICATION_ERROR, "@text/offline.comm-error-authentication-failed");
             }
         } catch (RuntimeException e) {
             logger.debug("Authentication error", e);
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR,
-                    "@text/offline.comm-error-authentication-error");
+            updateStatus(ThingStatusDetail.COMMUNICATION_ERROR, "@text/offline.comm-error-authentication-error");
         }
     }
 
     /**
      * Cleans up resources when the handler is disposed.
-     * Stops the refresh job.
+     * Stops the refresh job and the HTTP client.
      */
     @Override
     public void dispose() {
         stopRefreshJob();
         apiClient = null;
+        cachedClimateZoneId = null;
+        cachedHotWaterZoneId = null;
         try {
             if (httpClient.isStarted()) {
                 httpClient.stop();
@@ -161,7 +175,7 @@ public class RemehaHeatingHandler extends BaseThingHandler {
 
     /**
      * Starts the periodic data refresh job.
-     * 
+     *
      * @param intervalSeconds Refresh interval in seconds
      */
     private void startRefreshJob(int intervalSeconds) {
@@ -181,13 +195,9 @@ public class RemehaHeatingHandler extends BaseThingHandler {
 
     /**
      * Fetches latest data from Remeha API and updates all channel states.
-     * 
-     * Updates the following channels:
-     * - Room and outdoor temperatures
-     * - Target temperature
-     * - DHW temperature, target, mode, and status
-     * - Water pressure and pressure OK status
-     * - System error status
+     *
+     * If the dashboard request fails, the handler attempts re-authentication before
+     * setting the thing status to OFFLINE.
      */
     private void updateData() {
         RemehaApiClient client = apiClient;
@@ -198,152 +208,213 @@ public class RemehaHeatingHandler extends BaseThingHandler {
         try {
             JsonObject dashboard = client.getDashboard();
             if (dashboard == null) {
-                updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR,
-                        "@text/offline.comm-error-data-fetch-failed");
+                updateStatus(ThingStatusDetail.COMMUNICATION_ERROR, "@text/offline.comm-error-data-fetch-failed");
                 return;
             }
 
             updateStatus(ThingStatus.ONLINE);
-
-            JsonArray appliances = dashboard.getAsJsonArray("appliances");
-            if (appliances != null && appliances.size() > 0) {
-                JsonObject appliance = appliances.get(0).getAsJsonObject();
-
-                // Update channels with proper units
-                double pressure = appliance.get("waterPressure").getAsDouble();
-                logger.debug("Updating water pressure: {} bar", pressure);
-                updateState(CHANNEL_WATER_PRESSURE, new QuantityType<>(pressure, Units.BAR));
-                updateState(CHANNEL_STATUS, new StringType(appliance.get("errorStatus").getAsString()));
-                updateState(CHANNEL_WATER_PRESSURE_OK, OnOffType.from(appliance.get("waterPressureOK").getAsBoolean()));
-
-                JsonObject outdoorInfo = appliance.getAsJsonObject("outdoorTemperatureInformation");
-                if (outdoorInfo != null) {
-                    double temp = outdoorInfo.get("internetOutdoorTemperature").getAsDouble();
-                    updateState(CHANNEL_OUTDOOR_TEMPERATURE, new QuantityType<>(temp, SIUnits.CELSIUS));
-                }
-
-                // Climate zones
-                JsonArray climateZones = appliance.getAsJsonArray("climateZones");
-                if (climateZones != null && climateZones.size() > 0) {
-                    JsonObject zone = climateZones.get(0).getAsJsonObject();
-                    double roomTemp = zone.get("roomTemperature").getAsDouble();
-                    double targetTemp = zone.get("setPoint").getAsDouble();
-                    updateState(CHANNEL_ROOM_TEMPERATURE, new QuantityType<>(roomTemp, SIUnits.CELSIUS));
-                    updateState(CHANNEL_TARGET_TEMPERATURE, new QuantityType<>(targetTemp, SIUnits.CELSIUS));
-                }
-
-                // Hot water zones
-                JsonArray hotWaterZones = appliance.getAsJsonArray("hotWaterZones");
-                if (hotWaterZones != null && hotWaterZones.size() > 0) {
-                    JsonObject zone = hotWaterZones.get(0).getAsJsonObject();
-                    double dhwTemp = zone.get("dhwTemperature").getAsDouble();
-                    double dhwTarget = zone.get("targetSetpoint").getAsDouble();
-                    String dhwMode = zone.get("dhwZoneMode").getAsString();
-                    String dhwStatus = zone.get("dhwStatus").getAsString();
-                    updateState(CHANNEL_DHW_TEMPERATURE, new QuantityType<>(dhwTemp, SIUnits.CELSIUS));
-                    updateState(CHANNEL_DHW_TARGET, new QuantityType<>(dhwTarget, SIUnits.CELSIUS));
-                    updateState(CHANNEL_DHW_MODE, new StringType(dhwMode));
-                    updateState(CHANNEL_DHW_STATUS, new StringType(dhwStatus));
-                }
-            }
-        } catch (IllegalStateException | NullPointerException e) {
+            updateChannelsFromDashboard(dashboard);
+            updateHeatingCurve(client);
+        } catch (RuntimeException e) {
+            // An uncaught exception would silently cancel the scheduled refresh job
             logger.debug("Error updating data", e);
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR,
-                    "@text/offline.comm-error-data-update-failed");
+            updateStatus(ThingStatusDetail.COMMUNICATION_ERROR, "@text/offline.comm-error-data-update-failed");
         }
     }
 
     /**
+     * Updates all channel states from the dashboard JSON data and caches zone IDs.
+     *
+     * @param dashboard the dashboard JSON response
+     */
+    void updateChannelsFromDashboard(JsonObject dashboard) {
+        JsonArray appliances = dashboard.getAsJsonArray("appliances");
+        if (appliances == null || appliances.isEmpty()) {
+            return;
+        }
+
+        JsonObject appliance = appliances.get(0).getAsJsonObject();
+
+        updateQuantity(appliance, "waterPressure", CHANNEL_WATER_PRESSURE, Units.BAR);
+        updateString(appliance, "errorStatus", CHANNEL_STATUS);
+        updateBoolean(appliance, "waterPressureOK", CHANNEL_WATER_PRESSURE_OK);
+
+        JsonElement outdoorInfo = appliance.get("outdoorTemperatureInformation");
+        if (outdoorInfo != null && outdoorInfo.isJsonObject()) {
+            updateQuantity(outdoorInfo.getAsJsonObject(), "internetOutdoorTemperature", CHANNEL_OUTDOOR_TEMPERATURE,
+                    SIUnits.CELSIUS);
+        }
+
+        updateString(appliance, "activeThermalMode", CHANNEL_THERMAL_MODE);
+        updateString(appliance, "operatingMode", CHANNEL_OPERATING_MODE);
+        updateString(appliance, "seasonalMode", CHANNEL_SEASONAL_MODE);
+        JsonElement holidaySchedule = appliance.get("holidaySchedule");
+        if (holidaySchedule != null && holidaySchedule.isJsonObject()) {
+            updateBoolean(holidaySchedule.getAsJsonObject(), "active", CHANNEL_HOLIDAY_ACTIVE);
+        } else {
+            updateState(CHANNEL_HOLIDAY_ACTIVE, UnDefType.UNDEF);
+        }
+
+        // Climate zones
+        JsonArray climateZones = appliance.getAsJsonArray("climateZones");
+        if (climateZones != null && !climateZones.isEmpty()) {
+            JsonObject zone = climateZones.get(0).getAsJsonObject();
+            updateQuantity(zone, "roomTemperature", CHANNEL_ROOM_TEMPERATURE, SIUnits.CELSIUS);
+            updateQuantity(zone, "setPoint", CHANNEL_TARGET_TEMPERATURE, SIUnits.CELSIUS);
+
+            updateString(zone, "zoneMode", CHANNEL_ZONE_MODE);
+            updateString(zone, "activeComfortDemand", CHANNEL_HEATING_DEMAND);
+            updateQuantity(zone, "nextSetpoint", CHANNEL_NEXT_SETPOINT, SIUnits.CELSIUS);
+            updateDateTime(zone, "nextSwitchTime", CHANNEL_NEXT_SWITCH_TIME);
+            updateBoolean(zone, "firePlaceModeActive", CHANNEL_FIREPLACE_MODE_ACTIVE);
+
+            // Cache climate zone ID
+            JsonPrimitive climateZoneId = getPrimitive(zone, "climateZoneId");
+            if (climateZoneId != null) {
+                cachedClimateZoneId = climateZoneId.getAsString();
+            }
+        }
+
+        // Hot water zones
+        JsonArray hotWaterZones = appliance.getAsJsonArray("hotWaterZones");
+        if (hotWaterZones != null && !hotWaterZones.isEmpty()) {
+            JsonObject zone = hotWaterZones.get(0).getAsJsonObject();
+            updateQuantity(zone, "dhwTemperature", CHANNEL_DHW_TEMPERATURE, SIUnits.CELSIUS);
+            updateQuantity(zone, "targetSetpoint", CHANNEL_DHW_TARGET, SIUnits.CELSIUS);
+            updateString(zone, "dhwZoneMode", CHANNEL_DHW_MODE);
+            updateString(zone, "dhwStatus", CHANNEL_DHW_STATUS);
+
+            updateDateTime(zone, "nextSwitchTime", CHANNEL_DHW_NEXT_SWITCH_TIME);
+            updateBoolean(zone, "antiLegionellaEnabled", CHANNEL_DHW_ANTI_LEGIONELLA);
+
+            // Cache hot water zone ID
+            JsonPrimitive hotWaterZoneId = getPrimitive(zone, "hotWaterZoneId");
+            if (hotWaterZoneId != null) {
+                cachedHotWaterZoneId = hotWaterZoneId.getAsString();
+            }
+        }
+    }
+
+    /**
+     * Not every installation provides a heating curve. If it cannot be retrieved, the channels keep their state and
+     * the Thing status is not affected.
+     */
+    private void updateHeatingCurve(RemehaApiClient client) {
+        String climateZoneId = cachedClimateZoneId;
+        if (climateZoneId == null) {
+            return;
+        }
+        JsonObject curve = client.getHeatingCurve(climateZoneId);
+        if (curve == null) {
+            return;
+        }
+        JsonPrimitive slope = getPrimitive(curve, "slope");
+        updateState(CHANNEL_HEATING_CURVE_SLOPE,
+                slope == null || !slope.isNumber() ? UnDefType.UNDEF : new DecimalType(slope.getAsDouble()));
+        updateQuantity(curve, "baseSetpoint", CHANNEL_HEATING_CURVE_BASE_SETPOINT, SIUnits.CELSIUS);
+        updateQuantity(curve, "maxFlowTemperature", CHANNEL_HEATING_CURVE_MAX_FLOW_TEMPERATURE, SIUnits.CELSIUS);
+    }
+
+    /**
+     * Returns the value of the given key if it is a JSON primitive. Missing keys and JSON {@code null} values, which
+     * the Remeha API uses for unavailable values (e.g. no hot water temperature on some appliances), return null.
+     */
+    private @Nullable JsonPrimitive getPrimitive(JsonObject object, String key) {
+        JsonElement element = object.get(key);
+        return element != null && element.isJsonPrimitive() ? element.getAsJsonPrimitive() : null;
+    }
+
+    private void updateString(JsonObject object, String key, String channelId) {
+        JsonPrimitive primitive = getPrimitive(object, key);
+        updateState(channelId, primitive == null ? UnDefType.UNDEF : new StringType(primitive.getAsString()));
+    }
+
+    private void updateBoolean(JsonObject object, String key, String channelId) {
+        JsonPrimitive primitive = getPrimitive(object, key);
+        updateState(channelId, primitive == null || !primitive.isBoolean() ? UnDefType.UNDEF
+                : OnOffType.from(primitive.getAsBoolean()));
+    }
+
+    private <Q extends Quantity<Q>> void updateQuantity(JsonObject object, String key, String channelId, Unit<Q> unit) {
+        JsonPrimitive primitive = getPrimitive(object, key);
+        updateState(channelId, primitive == null || !primitive.isNumber() ? UnDefType.UNDEF
+                : new QuantityType<>(primitive.getAsDouble(), unit));
+    }
+
+    /** The API uses {@code 0001-01-01} timestamps for "not set", which are mapped to UNDEF. */
+    private void updateDateTime(JsonObject object, String key, String channelId) {
+        JsonPrimitive primitive = getPrimitive(object, key);
+        State state = UnDefType.UNDEF;
+        if (primitive != null && primitive.isString()) {
+            try {
+                Instant instant = Instant.parse(primitive.getAsString());
+                if (instant.isAfter(NOT_SET_TIMESTAMP)) {
+                    state = new DateTimeType(instant);
+                }
+            } catch (DateTimeParseException e) {
+                logger.debug("Cannot parse timestamp '{}' of '{}'", primitive.getAsString(), key);
+            }
+        }
+        updateState(channelId, state);
+    }
+
+    /**
      * Sets the target room temperature via API.
-     * 
+     *
      * @param temperature Target temperature in Celsius
      */
     private void setTargetTemperature(double temperature) {
         RemehaApiClient client = apiClient;
-        if (client != null) {
-            String climateZoneId = getClimateZoneId();
-            if (climateZoneId != null) {
-                if (!client.setTemperature(climateZoneId, temperature)) {
-                    logger.debug("Failed to set target temperature");
-                }
+        if (client == null) {
+            return;
+        }
+
+        String climateZoneId = cachedClimateZoneId;
+        if (climateZoneId == null) {
+            logger.debug("Climate zone ID not cached, fetching from dashboard");
+            JsonObject dashboard = client.getDashboard();
+            if (dashboard != null) {
+                updateChannelsFromDashboard(dashboard);
+                climateZoneId = cachedClimateZoneId;
             }
+        }
+        if (climateZoneId == null) {
+            logger.debug("Climate zone ID not available, cannot set temperature");
+            return;
+        }
+
+        if (!client.setTemperature(climateZoneId, temperature)) {
+            logger.debug("Failed to set target temperature to {}", temperature);
         }
     }
 
     /**
      * Sets the DHW (Domestic Hot Water) mode via API.
-     * 
+     *
      * @param mode DHW mode: "anti-frost", "schedule", or "continuous-comfort"
      */
     private void setDhwMode(String mode) {
         RemehaApiClient client = apiClient;
-        if (client != null) {
-            String hotWaterZoneId = getHotWaterZoneId();
-            if (hotWaterZoneId != null) {
-                if (!client.setDhwMode(hotWaterZoneId, mode)) {
-                    logger.debug("Failed to set DHW mode");
-                }
-            }
-        }
-    }
-
-    /**
-     * Retrieves the climate zone ID from the dashboard data.
-     * Used for temperature control API calls.
-     * 
-     * @return Climate zone ID or null if not available
-     */
-    private @Nullable String getClimateZoneId() {
-        RemehaApiClient client = apiClient;
         if (client == null) {
-            return null;
+            return;
         }
 
-        try {
+        String hotWaterZoneId = cachedHotWaterZoneId;
+        if (hotWaterZoneId == null) {
+            logger.debug("Hot water zone ID not cached, fetching from dashboard");
             JsonObject dashboard = client.getDashboard();
             if (dashboard != null) {
-                JsonArray appliances = dashboard.getAsJsonArray("appliances");
-                if (appliances != null && appliances.size() > 0) {
-                    JsonObject appliance = appliances.get(0).getAsJsonObject();
-                    JsonArray climateZones = appliance.getAsJsonArray("climateZones");
-                    if (climateZones != null && climateZones.size() > 0) {
-                        return climateZones.get(0).getAsJsonObject().get("climateZoneId").getAsString();
-                    }
-                }
+                updateChannelsFromDashboard(dashboard);
+                hotWaterZoneId = cachedHotWaterZoneId;
             }
-        } catch (IllegalStateException | NullPointerException e) {
-            logger.debug("Error getting climate zone ID: {}", e.getMessage());
         }
-        return null;
-    }
-
-    /**
-     * Retrieves the hot water zone ID from the dashboard data.
-     * Used for DHW control API calls.
-     * 
-     * @return Hot water zone ID or null if not available
-     */
-    private @Nullable String getHotWaterZoneId() {
-        RemehaApiClient client = apiClient;
-        if (client == null) {
-            return null;
+        if (hotWaterZoneId == null) {
+            logger.debug("Hot water zone ID not available, cannot set DHW mode");
+            return;
         }
 
-        try {
-            JsonObject dashboard = client.getDashboard();
-            if (dashboard != null) {
-                JsonArray appliances = dashboard.getAsJsonArray("appliances");
-                if (appliances != null && appliances.size() > 0) {
-                    JsonObject appliance = appliances.get(0).getAsJsonObject();
-                    JsonArray hotWaterZones = appliance.getAsJsonArray("hotWaterZones");
-                    if (hotWaterZones != null && hotWaterZones.size() > 0) {
-                        return hotWaterZones.get(0).getAsJsonObject().get("hotWaterZoneId").getAsString();
-                    }
-                }
-            }
-        } catch (IllegalStateException | NullPointerException e) {
-            logger.debug("Error getting hot water zone ID: {}", e.getMessage());
+        if (!client.setDhwMode(hotWaterZoneId, mode)) {
+            logger.debug("Failed to set DHW mode to {}", mode);
         }
-        return null;
     }
 }

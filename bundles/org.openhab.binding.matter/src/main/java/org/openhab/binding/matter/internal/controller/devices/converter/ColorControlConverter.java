@@ -70,6 +70,7 @@ public class ColorControlConverter extends GenericConverter<ColorControlCluster>
     // MIN / MAX)
     protected static final int MAX_DEFAULT_MIREDS = 667; // 1500K
     protected static final int MIN_DEFAULT_MIREDS = 153;
+    private static final ColorControlCluster.OptionsBitmap EXECUTE_IF_OFF = new ColorControlCluster.OptionsBitmap(true);
     protected boolean supportsHue = false;
     protected boolean supportsColorTemperature = false;
     protected int colorTempPhysicalMinMireds = 0;
@@ -90,10 +91,13 @@ public class ColorControlConverter extends GenericConverter<ColorControlCluster>
     private ColorUpdateState hueSaturationState = ColorUpdateState.READY;
     private ColorUpdateState xyState = ColorUpdateState.READY;
     private ColorUpdateState colorTemperatureState = ColorUpdateState.READY;
+    private LevelTransition transition;
+    private boolean ownsTransition = true;
 
     public ColorControlConverter(ColorControlCluster cluster, MatterBaseThingHandler handler, int endpointNumber,
             String labelPrefix) {
         super(cluster, handler, endpointNumber, labelPrefix);
+        transition = new LevelTransition(handler, endpointNumber, CHANNEL_ID_COLOR_COLOR);
         supportsHue = initializingCluster.featureMap.hueSaturation;
         supportsColorTemperature = initializingCluster.featureMap.colorTemperature;
         // The inovelli device for example sends a max mireds of 65279 (matter spec max value), which means they did not
@@ -133,18 +137,19 @@ public class ColorControlConverter extends GenericConverter<ColorControlCluster>
 
     @Override
     public void handleCommand(ChannelUID channelUID, Command command) {
+        Integer channelTransition = transition.channelTransitionTime(channelUID);
         if (command instanceof HSBType color) {
             PercentType brightness = color.getBrightness();
             if (brightness.equals(PercentType.ZERO)) {
                 handler.sendClusterCommand(endpointNumber, OnOffCluster.CLUSTER_NAME, OnOffCluster.off());
             } else {
-                ClusterCommand levelCommand = LevelControlCluster.moveToLevelWithOnOff(
-                        ValueUtils.percentToLevel(brightness), 0, levelControlOptionsBitmap, levelControlOptionsBitmap);
+                ClusterCommand levelCommand = LevelTransition.moveToLevelWithOnOff(
+                        ValueUtils.percentToLevel(brightness), channelTransition, levelControlOptionsBitmap);
                 handler.sendClusterCommand(endpointNumber, LevelControlCluster.CLUSTER_NAME, levelCommand);
                 if (supportsHue) {
-                    changeColorHueSaturation(color);
+                    changeColorHueSaturation(color, channelTransition);
                 } else {
-                    changeColorXY(color);
+                    changeColorXY(color, channelTransition);
                 }
             }
         } else if (command instanceof OnOffType onOffType) {
@@ -156,29 +161,35 @@ public class ColorControlConverter extends GenericConverter<ColorControlCluster>
                     handler.sendClusterCommand(endpointNumber, OnOffCluster.CLUSTER_NAME, OnOffCluster.on());
                 }
                 ClusterCommand tempCommand = ColorControlCluster.moveToColorTemperature(
-                        percentTypeToMireds(percentType), 0, initializingCluster.options, initializingCluster.options);
+                        percentTypeToMireds(percentType), transition.colorTransitionTime(channelTransition),
+                        EXECUTE_IF_OFF, EXECUTE_IF_OFF);
                 handler.sendClusterCommand(endpointNumber, ColorControlCluster.CLUSTER_NAME, tempCommand);
             } else {
                 if (percentType.equals(PercentType.ZERO)) {
                     handler.sendClusterCommand(endpointNumber, OnOffCluster.CLUSTER_NAME, OnOffCluster.off());
                 } else {
-                    ClusterCommand levelCommand = LevelControlCluster.moveToLevelWithOnOff(
-                            ValueUtils.percentToLevel(percentType), 0, levelControlOptionsBitmap,
-                            levelControlOptionsBitmap);
+                    ClusterCommand levelCommand = LevelTransition.moveToLevelWithOnOff(
+                            ValueUtils.percentToLevel(percentType), channelTransition, levelControlOptionsBitmap);
                     handler.sendClusterCommand(endpointNumber, LevelControlCluster.CLUSTER_NAME, levelCommand);
                 }
             }
         } else if (channelUID.getIdWithoutGroup().equals(CHANNEL_ID_COLOR_TEMPERATURE_ABS)
                 && command instanceof DecimalType decimal) {
-            ClusterCommand tempCommand = ColorControlCluster.moveToColorTemperature(decimal.intValue(), 0,
-                    initializingCluster.options, initializingCluster.options);
+            if (!lastOnOff) {
+                handler.sendClusterCommand(endpointNumber, OnOffCluster.CLUSTER_NAME, OnOffCluster.on());
+            }
+            ClusterCommand tempCommand = ColorControlCluster.moveToColorTemperature(decimal.intValue(),
+                    transition.colorTransitionTime(channelTransition), EXECUTE_IF_OFF, EXECUTE_IF_OFF);
             handler.sendClusterCommand(endpointNumber, ColorControlCluster.CLUSTER_NAME, tempCommand);
         } else if (channelUID.getIdWithoutGroup().equals(CHANNEL_ID_COLOR_TEMPERATURE_ABS)
                 && command instanceof QuantityType<?> quantity) {
             quantity = quantity.toInvertibleUnit(Units.MIRED);
             if (quantity != null) {
-                ClusterCommand tempCommand = ColorControlCluster.moveToColorTemperature(quantity.intValue(), 0,
-                        initializingCluster.options, initializingCluster.options);
+                if (!lastOnOff) {
+                    handler.sendClusterCommand(endpointNumber, OnOffCluster.CLUSTER_NAME, OnOffCluster.on());
+                }
+                ClusterCommand tempCommand = ColorControlCluster.moveToColorTemperature(quantity.intValue(),
+                        transition.colorTransitionTime(channelTransition), EXECUTE_IF_OFF, EXECUTE_IF_OFF);
                 handler.sendClusterCommand(endpointNumber, ColorControlCluster.CLUSTER_NAME, tempCommand);
             }
         }
@@ -256,10 +267,15 @@ public class ColorControlConverter extends GenericConverter<ColorControlCluster>
                 logger.debug("enhancedCurrentHue not supported yet");
                 break;
             case LevelControlCluster.ATTRIBUTE_CURRENT_LEVEL:
-                updateBrightness(ValueUtils.levelToPercent(numberValue));
+                updateBrightness(ValueUtils.levelToPercentWhenOn(numberValue));
                 break;
             case OnOffCluster.ATTRIBUTE_ON_OFF:
                 updateOnOff((Boolean) message.value);
+                break;
+            case LevelControlCluster.ATTRIBUTE_ON_OFF_TRANSITION_TIME:
+                if (ownsTransition) {
+                    transition.onEvent(message);
+                }
                 break;
             default:
                 logger.debug("Unknown attribute {}", message.path.attributeName);
@@ -270,12 +286,30 @@ public class ColorControlConverter extends GenericConverter<ColorControlCluster>
         super.onEvent(message);
     }
 
+    /**
+     * Uses the Level Control converter's transition. Only that converter handles its config and events.
+     */
+    public void shareTransition(LevelControlConverter levelControlConverter) {
+        transition = levelControlConverter.transition();
+        ownsTransition = false;
+    }
+
+    @Override
+    public void handleChannelConfigurationUpdate() {
+        if (ownsTransition) {
+            transition.applyConfiguredDefault();
+        }
+    }
+
     @Override
     public void initState() {
         initState(true, null);
     }
 
     public void initState(boolean onOff, @Nullable LevelControlCluster levelControlCluster) {
+        if (ownsTransition) {
+            transition.initialize(levelControlCluster);
+        }
         Integer brightness = 100;
         if (levelControlCluster != null) {
             if (levelControlCluster.currentLevel != null) {
@@ -285,7 +319,7 @@ public class ColorControlConverter extends GenericConverter<ColorControlCluster>
                 levelControlOptionsBitmap = levelControlCluster.options;
             }
         }
-        lastHSB = new HSBType(lastHSB.getHue(), lastHSB.getSaturation(), ValueUtils.levelToPercent(brightness));
+        lastHSB = new HSBType(lastHSB.getHue(), lastHSB.getSaturation(), ValueUtils.levelToPercentWhenOn(brightness));
         EnhancedColorModeEnum enhancedColorMode = initializingCluster.enhancedColorMode;
         ColorControlCluster.ColorModeEnum colorMode = initializingCluster.colorMode;
         if (enhancedColorMode != null) {
@@ -382,9 +416,8 @@ public class ColorControlConverter extends GenericConverter<ColorControlCluster>
 
     private void updateColorHSB() {
         float hueValue = lastHue * 360.0f / 254.0f;
-        float saturationValue = lastSaturation * 100.0f / 254.0f;
         DecimalType hue = new DecimalType(Float.valueOf(hueValue).toString());
-        PercentType saturation = new PercentType(Float.valueOf(saturationValue).toString());
+        PercentType saturation = ValueUtils.saturationToPercent(lastSaturation);
         updateColorHSB(hue, saturation);
         hueSaturationState = ColorUpdateState.READY;
     }
@@ -421,28 +454,29 @@ public class ColorControlConverter extends GenericConverter<ColorControlCluster>
     }
 
     private void updateColorTemperature() {
-        if (lastOnOff) {
-            updateState(CHANNEL_ID_COLOR_TEMPERATURE, miredsToPercentType(lastColorTemperatureMireds));
-            updateState(CHANNEL_ID_COLOR_TEMPERATURE_ABS,
-                    QuantityType.valueOf(Double.valueOf(lastColorTemperatureMireds), Units.MIRED));
-        }
+        updateState(CHANNEL_ID_COLOR_TEMPERATURE, miredsToPercentType(lastColorTemperatureMireds));
+        updateState(CHANNEL_ID_COLOR_TEMPERATURE_ABS,
+                QuantityType.valueOf(Double.valueOf(lastColorTemperatureMireds), Units.MIRED));
         colorTemperatureState = ColorUpdateState.READY;
         colorModeToTemperature();
     }
 
-    private void changeColorHueSaturation(HSBType color) {
+    private void changeColorHueSaturation(HSBType color, @Nullable Integer channelTransition) {
         int hue = (int) (color.getHue().floatValue() * 254.0f / 360.0f + 0.5f);
-        int saturation = ValueUtils.percentToLevel(color.getSaturation());
-        handler.sendClusterCommand(endpointNumber, ColorControlCluster.CLUSTER_NAME, ColorControlCluster
-                .moveToHueAndSaturation(hue, saturation, 0, initializingCluster.options, initializingCluster.options));
+        int saturation = ValueUtils.percentToSaturation(color.getSaturation());
+        handler.sendClusterCommand(endpointNumber, ColorControlCluster.CLUSTER_NAME,
+                ColorControlCluster.moveToHueAndSaturation(hue, saturation,
+                        transition.colorTransitionTime(channelTransition), initializingCluster.options,
+                        initializingCluster.options));
     }
 
-    private void changeColorXY(HSBType color) {
+    private void changeColorXY(HSBType color, @Nullable Integer channelTransition) {
         PercentType xy[] = color.toXY();
         int x = (int) (xy[0].floatValue() / 100.0f * 65536.0f + 0.5f); // up to 65279
         int y = (int) (xy[1].floatValue() / 100.0f * 65536.0f + 0.5f); // up to 65279
         handler.sendClusterCommand(endpointNumber, ColorControlCluster.CLUSTER_NAME,
-                ColorControlCluster.moveToColor(x, y, 0, initializingCluster.options, initializingCluster.options));
+                ColorControlCluster.moveToColor(x, y, transition.colorTransitionTime(channelTransition),
+                        initializingCluster.options, initializingCluster.options));
     }
 
     private PercentType miredsToPercentType(Integer mireds) {

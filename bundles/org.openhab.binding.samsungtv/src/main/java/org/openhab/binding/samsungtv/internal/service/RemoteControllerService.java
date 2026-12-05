@@ -17,8 +17,11 @@ import static org.openhab.binding.samsungtv.internal.SamsungTvBindingConstants.*
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -68,6 +71,8 @@ public class RemoteControllerService implements SamsungTvService {
     private static final List<String> refreshArt = Arrays.asList(ART_BRIGHTNESS, ART_ORIENTATION);
     private static final List<String> refreshApps = Arrays.asList(SOURCE_APP);
     private static final List<String> art2022 = Arrays.asList(ART_MODE, SET_ART_MODE);
+    private static final int ART_STATUS_ATTEMPTS = 3;
+    private static final long ART_STATUS_RETRY_MS = 2000;
 
     private String host;
     private boolean upnp;
@@ -75,6 +80,13 @@ public class RemoteControllerService implements SamsungTvService {
     private final int keyTiming = 300;
 
     private long busyUntil = System.currentTimeMillis();
+    private CompletableFuture<@Nullable Void> powerUpdate = CompletableFuture.completedFuture(null);
+    // incremented by stop(), so queued power updates from before it are dropped
+    private final AtomicInteger powerGeneration = new AtomicInteger();
+    private final Object artStatusLock = new Object();
+    // incremented by each art mode status refresh and by stop(), so a retry from an earlier refresh is dropped
+    private int artStatusGeneration;
+    private @Nullable ScheduledFuture<?> artStatusRetry;
 
     public boolean artMode = false;
     public boolean justStarted = true;
@@ -145,12 +157,73 @@ public class RemoteControllerService implements SamsungTvService {
         previousApp = "";
     }
 
+    /**
+     * Check the websockets when the TV comes online. A TV that restarted does not close them, and they would otherwise
+     * only be found dead at the next write or periodic ping.
+     */
+    public void pingConnections() {
+        if (remoteController instanceof RemoteControllerWebSocket webSocket) {
+            webSocket.ping();
+        }
+    }
+
+    /**
+     * Requests the art mode status, which also updates the power state. Frame TV's with newer firmware (art API 6000)
+     * do not send wakeup when they come out of standby, so the binding would otherwise not know the TV's mode. The
+     * request is repeated a few times while power and art mode are still off, as the send can fail, or the power
+     * state check can still report standby while the TV wakes. A newer refresh replaces one that is still retrying.
+     */
+    public void refreshArtModeStatus() {
+        requestArtModeStatus(ART_STATUS_ATTEMPTS, cancelArtStatusRetry());
+    }
+
+    // not synchronized on the service: it is called from putOnline() with the handler locked, and this service calls
+    // the handler
+    private void requestArtModeStatus(int attempts, int generation) {
+        synchronized (artStatusLock) {
+            if (generation != artStatusGeneration) {
+                return;
+            }
+        }
+        if (getPowerState() || artMode || !getArtModeSupported()
+                || !(remoteController instanceof RemoteControllerWebSocket)) {
+            return;
+        }
+        remoteController.getArtmodeStatus();
+        ScheduledExecutorService scheduler = getScheduler();
+        if (attempts > 1 && scheduler != null) {
+            synchronized (artStatusLock) {
+                // a newer refresh or stop() may have replaced this one while the request was sent
+                if (generation == artStatusGeneration) {
+                    artStatusRetry = scheduler.schedule(() -> requestArtModeStatus(attempts - 1, generation),
+                            ART_STATUS_RETRY_MS, TimeUnit.MILLISECONDS);
+                }
+            }
+        }
+    }
+
     @Override
     public void stop() {
+        powerGeneration.incrementAndGet();
+        cancelArtStatusRetry();
         try {
             remoteController.close();
         } catch (RemoteControllerException ignore) {
             // ignore error
+        }
+    }
+
+    /**
+     * @return the generation for a new art mode status refresh, any retry of an earlier one is dropped
+     */
+    private int cancelArtStatusRetry() {
+        synchronized (artStatusLock) {
+            ScheduledFuture<?> retry = artStatusRetry;
+            if (retry != null) {
+                retry.cancel(false);
+                artStatusRetry = null;
+            }
+            return ++artStatusGeneration;
         }
     }
 
@@ -160,6 +233,7 @@ public class RemoteControllerService implements SamsungTvService {
      */
     @Override
     public void clearCache() {
+        retryCount = 0;
         start();
     }
 
@@ -175,10 +249,13 @@ public class RemoteControllerService implements SamsungTvService {
         boolean result = false;
         if (!checkConnection() && !SET_ART_MODE.equals(channel)) {
             logger.debug("{}: RemoteController is not connected", host);
-            if (getArtMode2022() && retryCount < 4) {
+            if (retryCount < 4) {
                 retryCount += 1;
                 logger.debug("{}: Reconnecting RemoteController, retry: {}", host, retryCount);
                 start();
+                if ((POWER.equals(channel) || ART_MODE.equals(channel)) && OnOffType.ON.equals(command)) {
+                    return false;
+                }
                 return handler.handleCommand(channel, command, 3000);
             } else {
                 logger.warn("{}: TV is not responding - not reconnecting", host);
@@ -237,11 +314,22 @@ public class RemoteControllerService implements SamsungTvService {
 
             case POWER:
                 if (command instanceof OnOffType) {
+                    if (OnOffType.ON.equals(command) && handler.retargetModeOnWake(false)) {
+                        // another KEY_POWER would switch the waking TV to the other mode, request TV mode instead
+                        logger.debug("{}: TV is waking, requesting TV mode instead of sending KEY_POWER", host);
+                        result = true;
+                        break;
+                    }
+                    handler.clearModeOnWake();
                     if (!isUpnp()) {
                         // websocket uses KEY_POWER
                         if (OnOffType.ON.equals(command) != getPowerState()) {
                             // send key only to toggle state
                             sendKeys(KeyCode.KEY_POWER);
+                            if (OnOffType.ON.equals(command) && !artMode && getArtModeSupported()) {
+                                // waking from standby, see requestModeIfWaking()
+                                handler.setModeOnWake(false);
+                            }
                             if (getArtMode2022()) {
                                 if (!getPowerState() & !artMode) {
                                     // second key press to get out of art mode, once tv online
@@ -286,16 +374,27 @@ public class RemoteControllerService implements SamsungTvService {
                     // send key only to toggle state when power = off
                     if (!getPowerState()) {
                         if (OnOffType.ON.equals(command)) {
-                            if (!artMode) {
+                            if (handler.retargetModeOnWake(true)) {
+                                // another KEY_POWER would switch the waking TV to the other mode, request art mode
+                                logger.debug("{}: TV is waking, requesting art mode instead of sending KEY_POWER",
+                                        host);
+                            } else if (!artMode) {
                                 sendKeys(KeyCode.KEY_POWER);
+                                handler.setModeOnWake(true);
                             }
                         } else if (artMode) {
-                            // really switch off (long press of power)
-                            sendKeys(KeyCode.KEY_POWER, 4000);
+                            handler.clearModeOnWake();
+                            if (!handler.ipControlPowerOff()) {
+                                // really switch off (long press of power), newer Frame TV's ignore this
+                                sendKeys(KeyCode.KEY_POWER, 4000);
+                            }
                         }
-                    } else {
-                        // switch TV off
+                    } else if (OnOffType.ON.equals(command)) {
+                        // KEY_POWER switches a Frame TV from TV mode to art mode
                         sendKeys(KeyCode.KEY_POWER);
+                    } else if (!handler.ipControlPowerOff()) {
+                        // switch off from TV mode, a short KEY_POWER would switch to art mode instead
+                        sendKeys(KeyCode.KEY_POWER, 4000);
                     }
                     if (getArtMode2022()) {
                         if (OnOffType.ON.equals(command)) {
@@ -559,8 +658,62 @@ public class RemoteControllerService implements SamsungTvService {
         }
     }
 
+    /**
+     * {@link #powerUpdated(boolean, boolean)} for the art channel's reports on the websocket receive thread. Fetching
+     * the power state blocks on HTTP, so it runs on the scheduler instead, one update at a time in the order they were
+     * reported. Once a report is applied, the commanded mode is requested if the TV woke in the other one.
+     */
+    public synchronized void powerUpdatedAsync(boolean on, boolean artMode) {
+        ScheduledExecutorService scheduler = getScheduler();
+        int generation = powerGeneration.get();
+        if (scheduler == null) {
+            powerUpdated(on, artMode, generation, true);
+            return;
+        }
+        powerUpdate = powerUpdate.thenRunAsync(() -> powerUpdated(on, artMode, generation, true), scheduler)
+                .exceptionally(e -> {
+                    logger.debug("{}: Power update failed: {}", host, e.getMessage());
+                    return null;
+                });
+    }
+
+    /**
+     * Requests the commanded mode if the TV woke from standby in the other one, as a Frame TV wakes in the mode it was
+     * switched off from. The TV reports art mode status on wakeup and when the art channel reconnects. This runs in
+     * the power update that applies the report, which also ends the wake, so an ON command either changes the mode
+     * requested here, or is handled with the applied state.
+     *
+     * @param artMode the art mode the TV reports
+     */
+    private void requestModeIfWaking(boolean artMode) {
+        if (handler.takeModeOnWake(artMode)) {
+            logger.debug("{}: TV woke up in {} mode, requesting {} mode", host, artMode ? "art" : "TV",
+                    artMode ? "TV" : "art");
+            remoteController.getArtmodeStatus(
+                    String.format("{\"request\":\"set_artmode_status\",\"value\":\"%s\"}", artMode ? "off" : "on"));
+        }
+    }
+
     public void powerUpdated(boolean on, boolean artMode) {
+        powerUpdated(on, artMode, powerGeneration.get(), false);
+    }
+
+    private void powerUpdated(boolean on, boolean artMode, int generation, boolean artReport) {
+        if (generation != powerGeneration.get()) {
+            logger.debug("{}: Service stopped, dropping power update", host);
+            return;
+        }
         String powerState = fetchPowerState();
+        // the service may have been stopped during the fetch
+        if (generation != powerGeneration.get()) {
+            logger.debug("{}: Service stopped, dropping power update", host);
+            return;
+        }
+        if (artMode && "standby".equals(powerState) && handler.getModelYear() >= 25) {
+            // 2025 and later Frame TV's report PowerState standby in art mode, 2022 to 2024 report on
+            logger.debug("{}: PowerState standby in art mode, treating as art mode", host);
+            powerState = "on";
+        }
         if (!getArtMode2022()) {
             setArtModeSupported(true);
         }
@@ -571,6 +724,10 @@ public class RemoteControllerService implements SamsungTvService {
         }
         setPowerState(on);
         this.artMode = artMode;
+        if (on && !artMode) {
+            // IP Control pairing only works when the TV is on and not in art mode
+            handler.pairIpControl();
+        }
         // order of state updates is important to prevent extraneous transitions in overall state
         if (on) {
             handler.valueReceived(POWER, OnOffType.from(on));
@@ -579,6 +736,24 @@ public class RemoteControllerService implements SamsungTvService {
             handler.valueReceived(ART_MODE, OnOffType.from(artMode));
             handler.valueReceived(POWER, OnOffType.from(on));
         }
+        if (on || artMode) {
+            if (artReport) {
+                requestModeIfWaking(artMode);
+            } else {
+                handler.woke();
+            }
+        }
+    }
+
+    /**
+     * Clears the art mode when the TV went to standby, artMode ON then wakes the TV
+     */
+    public void clearArtMode() {
+        artMode = false;
+    }
+
+    public boolean getArtMode() {
+        return artMode;
     }
 
     public boolean getArtMode2022() {
@@ -609,8 +784,8 @@ public class RemoteControllerService implements SamsungTvService {
         return handler.fetchPowerState();
     }
 
-    public void setOffline() {
-        handler.setOffline();
+    public void setStandby() {
+        handler.setStandby();
     }
 
     public void putConfig(String key, String value) {
@@ -623,5 +798,9 @@ public class RemoteControllerService implements SamsungTvService {
 
     public @Nullable WebSocketFactory getWebSocketFactory() {
         return handler.getWebSocketFactory();
+    }
+
+    public boolean getLegacyCipherSuites() {
+        return handler.configuration.getLegacyCipherSuites();
     }
 }

@@ -13,8 +13,10 @@
 package org.openhab.binding.matter.internal.controller.devices.converter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
@@ -25,8 +27,10 @@ import org.eclipse.jdt.annotation.Nullable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.openhab.binding.matter.internal.client.dto.cluster.ClusterCommand;
 import org.openhab.binding.matter.internal.client.dto.cluster.gen.ColorControlCluster;
 import org.openhab.binding.matter.internal.client.dto.cluster.gen.ColorControlCluster.ColorModeEnum;
 import org.openhab.binding.matter.internal.client.dto.cluster.gen.LevelControlCluster;
@@ -39,7 +43,10 @@ import org.openhab.core.library.types.QuantityType;
 import org.openhab.core.library.unit.Units;
 import org.openhab.core.thing.Channel;
 import org.openhab.core.thing.ChannelGroupUID;
+import org.openhab.core.thing.ChannelUID;
 import org.openhab.core.types.StateDescription;
+
+import com.google.gson.JsonNull;
 
 /**
  * Test class for ColorControlConverter
@@ -59,6 +66,10 @@ class ColorControlConverterTest extends BaseMatterConverterTest {
     @Mock
     @NonNullByDefault({})
     private ColorControlConverter converter;
+
+    private static final ChannelUID COLOR_CHANNEL = new ChannelUID("matter:node:test:12345:1#colorcontrol-color");
+    private static final ChannelUID TEMPERATURE_CHANNEL = new ChannelUID(
+            "matter:node:test:12345:1#colorcontrol-temperature-abs");
 
     @Override
     @BeforeEach
@@ -239,6 +250,115 @@ class ColorControlConverterTest extends BaseMatterConverterTest {
         mockColorCluster.colorTempPhysicalMinMireds = ColorControlConverter.MIN_MIREDS;
         converter = new ColorControlConverter(mockColorCluster, mockHandler, 1, "TestLabel");
         assertEquals(ColorControlConverter.MIN_DEFAULT_MIREDS, converter.colorTempPhysicalMinMireds);
+    }
+
+    @Test
+    void testLitBulbAtItsDimmestIsNotReportedAsOff() {
+        AttributeChangedMessage msg = new AttributeChangedMessage();
+        msg.path = new Path();
+        msg.path.attributeName = "currentLevel";
+        msg.value = 1;
+        converter.onEvent(msg);
+
+        verify(mockHandler, times(1)).updateState(eq(1), eq("colorcontrol-color"), eq(new HSBType("0,0,1")));
+    }
+
+    @Test
+    void testFullyDesaturatedCommandReachesWhite() {
+        converter.handleCommand(new ChannelUID("matter:node:test:12345:1#colorcontrol-color"),
+                new HSBType("180,0,100"));
+        assertEquals(0, capturedCommand(ColorControlCluster.CLUSTER_NAME).args.get("saturation"));
+    }
+
+    @Test
+    void testColorCommandBrightnessUsesTheLightingRange() {
+        converter.handleCommand(new ChannelUID("matter:node:test:12345:1#colorcontrol-color"),
+                new HSBType("180,100,1"));
+        assertEquals(4, capturedCommand(LevelControlCluster.CLUSTER_NAME).args.get("level"));
+    }
+
+    @Test
+    void testColorCommandUsesTheDeviceDefaultTransition() {
+        mockLevelCluster.onOffTransitionTime = 8;
+        converter.initState(true, mockLevelCluster);
+        converter.handleCommand(COLOR_CHANNEL, new HSBType("120,100,100"));
+        assertEquals(8, capturedCommand(ColorControlCluster.CLUSTER_NAME).args.get("transitionTime"));
+        assertEquals(JsonNull.INSTANCE, capturedCommand(LevelControlCluster.CLUSTER_NAME).args.get("transitionTime"));
+    }
+
+    @Test
+    void testColorCommandIsInstantWithoutADeviceDefault() {
+        converter.initState(true, mockLevelCluster);
+        converter.handleCommand(COLOR_CHANNEL, new HSBType("120,100,100"));
+        assertEquals(0, capturedCommand(ColorControlCluster.CLUSTER_NAME).args.get("transitionTime"));
+    }
+
+    @Test
+    void testChannelTransitionTimeIsSentWithLevelAndColor() {
+        mockLevelCluster.onOffTransitionTime = 8;
+        converter.initState(true, mockLevelCluster);
+        setChannelTransitionTime(COLOR_CHANNEL, "1.5");
+        converter.handleCommand(COLOR_CHANNEL, new HSBType("120,100,100"));
+        assertEquals(15, capturedCommand(ColorControlCluster.CLUSTER_NAME).args.get("transitionTime"));
+        assertEquals(15, capturedCommand(LevelControlCluster.CLUSTER_NAME).args.get("transitionTime"));
+    }
+
+    @Test
+    void testColorTemperatureUsesItsOwnChannelTransitionTime() {
+        converter.initState(true, mockLevelCluster);
+        setChannelTransitionTime(TEMPERATURE_CHANNEL, "3");
+        converter.handleCommand(TEMPERATURE_CHANNEL, new DecimalType(300));
+        assertEquals(30, capturedCommand(ColorControlCluster.CLUSTER_NAME).args.get("transitionTime"));
+        converter.handleCommand(COLOR_CHANNEL, new HSBType("120,100,100"));
+        assertEquals(0, capturedCommand(ColorControlCluster.CLUSTER_NAME).args.get("transitionTime"));
+    }
+
+    @Test
+    void testDeviceDefaultAboveTheColorLimitIsCapped() {
+        mockLevelCluster.onOffTransitionTime = 65535;
+        converter.initState(true, mockLevelCluster);
+        converter.handleCommand(COLOR_CHANNEL, new HSBType("120,100,100"));
+        assertEquals(65534, capturedCommand(ColorControlCluster.CLUSTER_NAME).args.get("transitionTime"));
+    }
+
+    @Test
+    void testSharedTransitionIsLeftToTheLevelControlConverter() {
+        mockLevelCluster.featureMap = new LevelControlCluster.FeatureMap(true, true, false);
+        mockLevelCluster.onOffTransitionTime = 8;
+        LevelControlConverter levelConverter = new LevelControlConverter(mockLevelCluster, mockHandler, 1, "TestLabel");
+        converter.shareTransition(levelConverter);
+        converter.initState();
+        verify(mockConfigDescriptionProvider, never()).addConfigDescription(any());
+
+        levelConverter.initState(true);
+        converter.handleCommand(COLOR_CHANNEL, new HSBType("120,100,100"));
+        assertEquals(8, capturedCommand(ColorControlCluster.CLUSTER_NAME).args.get("transitionTime"));
+    }
+
+    @Test
+    void testColorTemperatureCommandUsesTheDeviceDefaultTransition() {
+        mockLevelCluster.onOffTransitionTime = 8;
+        converter.initState(true, mockLevelCluster);
+        converter.handleCommand(TEMPERATURE_CHANNEL, new DecimalType(300));
+        assertEquals(8, capturedCommand(ColorControlCluster.CLUSTER_NAME).args.get("transitionTime"));
+    }
+
+    @Test
+    void testDeviceDefaultChangedElsewhereIsUsedForColor() {
+        converter.initState(true, mockLevelCluster);
+        AttributeChangedMessage message = new AttributeChangedMessage();
+        message.path = new Path();
+        message.path.attributeName = LevelControlCluster.ATTRIBUTE_ON_OFF_TRANSITION_TIME;
+        message.value = 12;
+        converter.onEvent(message);
+        converter.handleCommand(COLOR_CHANNEL, new HSBType("120,100,100"));
+        assertEquals(12, capturedCommand(ColorControlCluster.CLUSTER_NAME).args.get("transitionTime"));
+    }
+
+    private ClusterCommand capturedCommand(String clusterName) {
+        ArgumentCaptor<ClusterCommand> captor = ArgumentCaptor.forClass(ClusterCommand.class);
+        verify(mockHandler, atLeastOnce()).sendClusterCommand(eq(1), eq(clusterName), captor.capture());
+        return captor.getValue();
     }
 
     @Test

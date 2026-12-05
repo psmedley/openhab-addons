@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import javax.measure.Unit;
 
@@ -43,6 +44,7 @@ import org.openhab.core.thing.binding.ThingHandlerCallback;
 import org.openhab.core.thing.binding.builder.ChannelBuilder;
 import org.openhab.core.thing.binding.builder.ThingBuilder;
 import org.openhab.core.thing.binding.generic.ChannelTransformation;
+import org.openhab.core.thing.type.ChannelKind;
 import org.openhab.core.thing.type.ChannelTypeUID;
 import org.openhab.core.types.StateDescription;
 import org.openhab.core.types.util.UnitUtils;
@@ -53,6 +55,7 @@ import org.slf4j.LoggerFactory;
  * This handler manages manual created Things with manually added channels to link to MQTT topics.
  *
  * @author David Graeff - Initial contribution
+ * @author Arne Seime - Keep availability subscriptions when started again
  */
 @NonNullByDefault
 public class GenericMQTTThingHandler extends AbstractMQTTThingHandler implements ChannelStateUpdateListener {
@@ -86,11 +89,19 @@ public class GenericMQTTThingHandler extends AbstractMQTTThingHandler implements
      */
     @Override
     protected CompletableFuture<@Nullable Void> start(MqttBrokerConnection connection) {
-        // availability topics are also started asynchronously, so no problem here
-        clearAllAvailabilityTopics();
+        return start(connection, getStartGeneration());
+    }
+
+    @Override
+    protected CompletableFuture<@Nullable Void> start(MqttBrokerConnection connection, int generation) {
+        // Availability topics removed by stop() are added again. Existing ones are kept: start() also runs when the
+        // framework reports the bridge status after the thing was initialized, and recreating the subscriptions would
+        // drop the received availability until the retained message is delivered again.
         initializeAvailabilityTopicsFromConfig();
-        return channelStateByChannelUID.values().stream().map(c -> c.start(connection, scheduler, 0))
-                .collect(FutureCollector.allOf()).thenRun(() -> calculateAndUpdateThingStatus(false));
+        return Stream
+                .concat(Stream.of(super.start(connection)),
+                        channelStateByChannelUID.values().stream().map(c -> c.start(connection, scheduler, 0)))
+                .collect(FutureCollector.allOf()).thenRun(() -> calculateAndUpdateThingStatusIfStarted(generation));
     }
 
     @Override
@@ -135,7 +146,7 @@ public class GenericMQTTThingHandler extends AbstractMQTTThingHandler implements
 
         ThingHandlerCallback callback = getCallback();
         if (callback == null) {
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.NONE, "Framework failure: callback must not be null");
+            updateStatus(ThingStatus.OFFLINE, "Framework failure: callback must not be null");
             return;
         }
 
@@ -150,6 +161,18 @@ public class GenericMQTTThingHandler extends AbstractMQTTThingHandler implements
                 continue;
             }
             final ChannelConfig channelConfig = channel.getConfiguration().as(ChannelConfig.class);
+            ChannelBuilder channelBuilder = null;
+
+            String channelTypeId = channelTypeUID.getId();
+            boolean contactChannel = MqttBindingConstants.CONTACT.equals(channelTypeId);
+            boolean triggerChannel = channelConfig.trigger || MqttBindingConstants.TRIGGER.equals(channelTypeId);
+            if (channelConfig.stateTopic.isBlank()
+                    && (triggerChannel || contactChannel || channelConfig.commandTopic.isBlank())) {
+                String requiredTopics = triggerChannel || contactChannel ? "stateTopic" : "stateTopic or commandTopic";
+                logger.warn("Channel '{}' must define {}", channel.getUID(), requiredTopics);
+                configErrors.add(channel.getUID());
+                continue;
+            }
 
             if (channelTypeUID
                     .equals(new ChannelTypeUID(MqttBindingConstants.BINDING_ID, MqttBindingConstants.NUMBER))) {
@@ -159,7 +182,7 @@ public class GenericMQTTThingHandler extends AbstractMQTTThingHandler implements
                 // Number
                 String actualItemType = channel.getAcceptedItemType();
                 if (!expectedItemType.equals(actualItemType)) {
-                    ChannelBuilder channelBuilder = callback.createChannelBuilder(channel.getUID(), channelTypeUID)
+                    channelBuilder = callback.createChannelBuilder(channel.getUID(), channelTypeUID)
                             .withAcceptedItemType(expectedItemType).withConfiguration(channel.getConfiguration());
                     String label = channel.getLabel();
                     if (label != null) {
@@ -169,18 +192,29 @@ public class GenericMQTTThingHandler extends AbstractMQTTThingHandler implements
                     if (description != null) {
                         channelBuilder.withDescription(description);
                     }
-                    thingBuilder.withoutChannel(channel.getUID());
-                    thingBuilder.withChannel(channelBuilder.build());
-                    modified = true;
                 }
+            }
+
+            boolean shouldBeTrigger = MqttBindingConstants.TRIGGER.equals(channelTypeId)
+                    || (channelConfig.trigger && (contactChannel || channelConfig.commandTopic.isBlank())
+                            && !MqttBindingConstants.IMAGE.equals(channelTypeId));
+            ChannelKind expectedKind = shouldBeTrigger ? ChannelKind.TRIGGER : ChannelKind.STATE;
+            if (channelBuilder == null && channel.getKind() != expectedKind) {
+                channelBuilder = ChannelBuilder.create(channel);
+            }
+            if (channelBuilder != null) {
+                channelBuilder.withKind(expectedKind);
+                thingBuilder.withoutChannel(channel.getUID());
+                thingBuilder.withChannel(channelBuilder.build());
+                modified = true;
             }
 
             try {
                 Value value = ValueFactory.createValueState(channelConfig, channelTypeUID.getId());
                 ChannelState channelState = createChannelState(channelConfig, channel.getUID(), value);
                 channelStateByChannelUID.put(channel.getUID(), channelState);
-                StateDescription description = value.createStateDescription(channelConfig.commandTopic.isBlank())
-                        .build().toStateDescription();
+                StateDescription description = value.createStateDescription(channelState.isReadOnly()).build()
+                        .toStateDescription();
                 if (description != null) {
                     stateDescProvider.setDescription(channel.getUID(), description);
                 }
@@ -197,7 +231,7 @@ public class GenericMQTTThingHandler extends AbstractMQTTThingHandler implements
         // If some channels could not start up, put the entire thing offline and display the channels
         // in question to the user.
         if (!configErrors.isEmpty()) {
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_ERROR, "Remove and recreate: "
+            updateStatus(ThingStatusDetail.CONFIGURATION_ERROR, "Invalid channel configuration: "
                     + configErrors.stream().map(ChannelUID::getAsString).collect(Collectors.joining(",")));
             return;
         }
@@ -206,10 +240,12 @@ public class GenericMQTTThingHandler extends AbstractMQTTThingHandler implements
 
     @Override
     protected void updateThingStatus(boolean messageReceived, Optional<Boolean> availibilityTopicsSeen) {
-        if (availibilityTopicsSeen.orElse(true)) {
-            updateStatus(ThingStatus.ONLINE, ThingStatusDetail.NONE);
+        if (isAvailabilityPending()) {
+            updateStatus(ThingStatus.UNKNOWN);
+        } else if (availibilityTopicsSeen.orElse(true)) {
+            updateStatus(ThingStatus.ONLINE);
         } else {
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.NONE);
+            updateStatus(ThingStatus.OFFLINE);
         }
     }
 

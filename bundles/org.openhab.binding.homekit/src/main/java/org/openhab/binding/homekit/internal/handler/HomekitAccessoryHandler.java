@@ -139,6 +139,11 @@ public class HomekitAccessoryHandler extends HomekitBaseAccessoryHandler {
     private volatile @Nullable Channel stopMoveChannel = null;
 
     /*
+     * Channel for the current position (rollershutters)
+     */
+    private volatile @Nullable Channel positionCurrentChannel = null;
+
+    /*
      * Internal record representing a link between an OH channel and a HomeKit characteristic type & iid.
      * Used for light model management.
      */
@@ -168,7 +173,7 @@ public class HomekitAccessoryHandler extends HomekitBaseAccessoryHandler {
     /**
      * Converts an openHAB Command to a suitable object for writing to a HomeKit characteristic.
      * It handles various conversions including unit conversion, clamping to min/max values,
-     * and converting specific types like OnOffType and OpenClosedType to boolean.
+     * and converting specific types like OnOffType to boolean.
      *
      * @param command the command to convert
      * @param channel the channel for which the command is being converted
@@ -185,8 +190,6 @@ public class HomekitAccessoryHandler extends HomekitBaseAccessoryHandler {
                 object = new PercentType(100 - percent.intValue());
             } else if (object instanceof OnOffType onOff) {
                 object = onOff == OnOffType.ON ? PercentType.HUNDRED : PercentType.ZERO;
-            } else if (object instanceof OpenClosedType openClosed) {
-                object = openClosed == OpenClosedType.OPEN ? PercentType.HUNDRED : PercentType.ZERO;
             } else if (object instanceof UpDownType upDown) {
                 object = upDown == UpDownType.UP ? PercentType.HUNDRED : PercentType.ZERO;
             }
@@ -251,11 +254,6 @@ public class HomekitAccessoryHandler extends HomekitBaseAccessoryHandler {
         // convert on/off to boolean
         if (object instanceof OnOffType onOff) {
             object = Boolean.valueOf(onOff == OnOffType.ON);
-        }
-
-        // convert open/closed to boolean
-        if (object instanceof OpenClosedType openClosed) {
-            object = Boolean.valueOf(openClosed == OpenClosedType.OPEN);
         }
 
         // convert datetime to string
@@ -495,8 +493,11 @@ public class HomekitAccessoryHandler extends HomekitBaseAccessoryHandler {
             if (command instanceof StopMoveType stopMoveType && StopMoveType.STOP == stopMoveType) {
                 if (stopMoveChannel instanceof Channel stopMoveChannel) {
                     writeChannel(stopMoveChannel, OnOffType.ON);
-                } else if (readChannel(channel) instanceof Command actualPosition) {
-                    writeChannel(channel, actualPosition);
+                } else if (positionCurrentChannel instanceof Channel positionChannel
+                        && readChannel(positionChannel) instanceof Command currentPosition) {
+                    writeChannel(channel, currentPosition);
+                } else {
+                    logger.debug("{} not able to execute stop command", thing.getUID());
                 }
             } else if (channelUID.equals(lightModelClientHSBTypeChannel)) {
                 lightModelHandleCommand(command);
@@ -541,14 +542,19 @@ public class HomekitAccessoryHandler extends HomekitBaseAccessoryHandler {
     public void initialize() {
         super.initialize();
         if (isBridgedAccessory) {
-            if (getBridge() instanceof Bridge bridge && bridge.getStatus() == ThingStatus.ONLINE) {
+            Bridge bridge = getBridge();
+            if (bridge == null) {
+                logger.debug("Bridge unavailable while initializing Thing: {}", thing.getUID());
+                return;
+            }
+            if (bridge.getStatus() == ThingStatus.ONLINE) {
                 scheduler.submit(() -> {
                     onConnectedThingAccessoriesLoaded();
                     enableEvents(true);
                     updateStatus(ThingStatus.ONLINE);
                 });
             } else {
-                updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.BRIDGE_OFFLINE);
+                updateStatus(ThingStatusDetail.BRIDGE_OFFLINE);
             }
         }
     }
@@ -560,6 +566,7 @@ public class HomekitAccessoryHandler extends HomekitBaseAccessoryHandler {
         lightModelLinks.clear();
         lightModelClientHSBTypeChannel = null;
         stopMoveChannel = null;
+        positionCurrentChannel = null;
         super.dispose();
     }
 
@@ -731,20 +738,26 @@ public class HomekitAccessoryHandler extends HomekitBaseAccessoryHandler {
     }
 
     /**
-     * Initializes the stop/move button channel by searching for a characteristic of type POSITION_HOLD.
+     * Initializes the stop/move button channel by searching for a characteristic of type POSITION_HOLD,
+     * and the current position channel by searching for a characteristic of type POSITION_CURRENT.
      *
      * @param accessory the accessory containing the characteristics
      * @param channels the list of channels to search
      */
     private void stopMoveFinalize(Accessory accessory, Map<String, Channel> channels) {
+        stopMoveChannel = null;
+        positionCurrentChannel = null;
         for (Channel channel : channels.values()) {
             if (channel.getProperties().get(PROPERTY_IID) instanceof String iid) {
                 for (Service service : accessory.services) {
                     for (Characteristic cxx : service.characteristics) {
-                        if (iid.equals(String.valueOf(cxx.iid))
-                                && CharacteristicType.POSITION_HOLD == cxx.getCharacteristicType()) {
-                            stopMoveChannel = channel;
-                            return;
+                        if (iid.equals(String.valueOf(cxx.iid))) {
+                            CharacteristicType cxxType = cxx.getCharacteristicType();
+                            if (CharacteristicType.POSITION_HOLD == cxxType) {
+                                stopMoveChannel = channel;
+                            } else if (CharacteristicType.POSITION_CURRENT == cxxType) {
+                                positionCurrentChannel = channel;
+                            }
                         }
                     }
                 }
@@ -1264,8 +1277,7 @@ public class HomekitAccessoryHandler extends HomekitBaseAccessoryHandler {
                 getScheduler().schedule(() -> doMigration(sourceUniqueId, sourceThing, targetBridge, targetThing),
                         MIGRATION_DELAY_SECONDS, TimeUnit.SECONDS);
                 logger.info("{} has embedded accessories; auto-migrating it", thing.getUID());
-                updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_PENDING,
-                        "@text/status.migrating-accessory-to-bridge");
+                updateStatus(ThingStatus.UNKNOWN, "@text/status.migrating-accessory-to-bridge");
                 return true;
             } catch (Exception e) {
                 migrating.set(false);
@@ -1333,8 +1345,7 @@ public class HomekitAccessoryHandler extends HomekitBaseAccessoryHandler {
             logger.warn("{} while auto-migrating {} to {}; try editing Thing-Type from 'accessory' to 'bridge'.",
                     e.getMessage(), oldThing.getUID(), newBridge.getUID());
             migrating.set(false);
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_PENDING,
-                    "@text/status.migrating-accessory-to-bridge-failed");
+            updateStatus(ThingStatusDetail.CONFIGURATION_ERROR, "@text/status.migrating-accessory-to-bridge-failed");
             return;
         }
         String mac = thing.getProperties().get(Thing.PROPERTY_MAC_ADDRESS);

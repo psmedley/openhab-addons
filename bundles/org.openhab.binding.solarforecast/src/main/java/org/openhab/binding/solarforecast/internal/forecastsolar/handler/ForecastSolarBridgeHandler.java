@@ -19,8 +19,10 @@ import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ScheduledExecutorService;
@@ -74,6 +76,8 @@ public class ForecastSolarBridgeHandler extends BaseBridgeHandler implements Sol
     private Instant calmDownEnd = Instant.MIN;
     private @Nullable ScheduledFuture<?> refreshJob;
     private @Nullable PointType homeLocation;
+    // site configuration the plane forecasts were fetched with, only accessed in initialize()
+    private @Nullable Map<String, Object> appliedConfiguration;
 
     protected CopyOnWriteArrayList<ForecastSolarPlaneHandler> planes = new CopyOnWriteArrayList<>();
 
@@ -97,15 +101,14 @@ public class ForecastSolarBridgeHandler extends BaseBridgeHandler implements Sol
                 homeLocation = new PointType(configuration.location);
                 // continue with location from configuration
             } catch (Exception e) {
-                updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_ERROR, e.getMessage());
+                updateStatus(ThingStatusDetail.CONFIGURATION_ERROR, e.getMessage());
                 return;
             }
         }
         // handle location error cases
         PointType localHomeLocation = homeLocation;
         if (localHomeLocation == null) {
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_ERROR,
-                    "@text/solarforecast.site.status.location-missing");
+            updateStatus(ThingStatusDetail.CONFIGURATION_ERROR, "@text/solarforecast.site.status.location-missing");
             return;
         }
 
@@ -115,6 +118,23 @@ public class ForecastSolarBridgeHandler extends BaseBridgeHandler implements Sol
         updateConfiguration(editConfig);
         configuration = getConfigAs(ForecastSolarBridgeConfiguration.class);
 
+        // Planes stay attached while the site is reinitialized. Discard their forecasts only if the site
+        // configuration changed, queued before the refresh job so its first run fetches new forecasts.
+        Map<String, Object> current = new HashMap<>(getConfig().getProperties());
+        Map<String, Object> previous = appliedConfiguration;
+        appliedConfiguration = current;
+        if (previous != null && !previous.equals(current)) {
+            // A new API key has its own quota, so the 429 cooldown of the previous key no longer applies.
+            // Other edits keep the cooldown. Cleared in the same task, as calmDownEnd is used on this scheduler.
+            boolean apiKeyChanged = !Objects.toString(previous.get("apiKey"), EMPTY)
+                    .equals(Objects.toString(current.get("apiKey"), EMPTY));
+            sequentialScheduler.execute(() -> {
+                if (apiKeyChanged) {
+                    calmDownEnd = Instant.MIN;
+                }
+                planes.forEach(ForecastSolarPlaneHandler::resetForecast);
+            });
+        }
         updateStatus(ThingStatus.UNKNOWN);
         refreshJob = sequentialScheduler.scheduleWithFixedDelay(this::updateData, 0, REFRESH_ACTUAL_INTERVAL,
                 TimeUnit.MINUTES);
@@ -176,8 +196,7 @@ public class ForecastSolarBridgeHandler extends BaseBridgeHandler implements Sol
     protected void updateData() {
         // 1) check if there are planes attached return immediately if not
         if (planes.isEmpty()) {
-            updateStatus(ThingStatus.UNKNOWN, ThingStatusDetail.NOT_YET_READY,
-                    "@text/solarforecast.site.status.no-planes");
+            updateStatus(ThingStatus.UNKNOWN, "@text/solarforecast.site.status.no-planes");
             return;
         }
         // 2) all planes update their data, dirty flags inside each handler is set if new forecast was fetched
@@ -195,7 +214,7 @@ public class ForecastSolarBridgeHandler extends BaseBridgeHandler implements Sol
                 updateTimeseries();
             }
         } catch (SolarForecastException sfe) {
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.NONE,
+            updateStatus(ThingStatus.OFFLINE,
                     "@text/solarforecast.site.status.exception [\"" + sfe.getMessage() + "\"]");
         }
     }
@@ -255,7 +274,7 @@ public class ForecastSolarBridgeHandler extends BaseBridgeHandler implements Sol
         if (calmDownEnd.isAfter(Utils.now())) {
             // wait until calm down time is expired
             long minutes = Duration.between(Utils.now(), calmDownEnd).toMinutes();
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR,
+            updateStatus(ThingStatusDetail.COMMUNICATION_ERROR,
                     "@text/solarforecast.site.status.calmdown [\"" + minutes + "\"]");
             return true;
         }

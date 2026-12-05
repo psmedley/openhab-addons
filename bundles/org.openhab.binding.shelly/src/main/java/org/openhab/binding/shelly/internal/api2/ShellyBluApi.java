@@ -14,10 +14,13 @@ package org.openhab.binding.shelly.internal.api2;
 
 import static org.openhab.binding.shelly.internal.ShellyBindingConstants.*;
 import static org.openhab.binding.shelly.internal.api1.Shelly1ApiJsonDTO.*;
-import static org.openhab.binding.shelly.internal.api2.ShellyBluJsonDTO.*;
+import static org.openhab.binding.shelly.internal.api2.dto.ShellyBluJsonDTO.*;
 import static org.openhab.binding.shelly.internal.util.ShellyUtils.*;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ScheduledExecutorService;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
@@ -37,17 +40,26 @@ import org.openhab.binding.shelly.internal.api1.Shelly1ApiJsonDTO.ShellyStatusSe
 import org.openhab.binding.shelly.internal.api1.Shelly1ApiJsonDTO.ShellyStatusSensor.ShellySensorLux;
 import org.openhab.binding.shelly.internal.api1.Shelly1ApiJsonDTO.ShellyStatusSensor.ShellySensorState;
 import org.openhab.binding.shelly.internal.api2.Shelly2ApiJsonDTO.Shelly2NotifyEvent;
+import org.openhab.binding.shelly.internal.api2.Shelly2ApiJsonDTO.Shelly2NotifyEventData;
 import org.openhab.binding.shelly.internal.api2.Shelly2ApiJsonDTO.Shelly2RpcNotifyEvent;
-import org.openhab.binding.shelly.internal.api2.ShellyBluJsonDTO.Shelly2NotifyBluEventData;
+import org.openhab.binding.shelly.internal.api2.dto.ShellyBluJsonDTO.Shelly2NotifyBluEventData;
+import org.openhab.binding.shelly.internal.api2.dto.ShellyBluJsonDTO.Shelly2NotifyBluEventData.Shelly2NotifyBluEventDimmer;
 import org.openhab.binding.shelly.internal.config.ShellyApiConfiguration;
 import org.openhab.binding.shelly.internal.discovery.ShellyThingCreator;
 import org.openhab.binding.shelly.internal.handler.ShellyBluHandler;
 import org.openhab.binding.shelly.internal.handler.ShellyComponents;
 import org.openhab.binding.shelly.internal.handler.ShellyThingInterface;
 import org.openhab.binding.shelly.internal.handler.ShellyThingTable;
+import org.openhab.binding.shelly.internal.provider.ShellyChannelDefinitions;
+import org.openhab.core.i18n.LocationProvider;
+import org.openhab.core.library.types.PointType;
 import org.openhab.core.thing.ThingTypeUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonSyntaxException;
 
 /**
  * {@link ShellyBluApi} handles the Shelly BLU Bluetooth Low Energy device protocol.
@@ -71,12 +83,18 @@ import org.slf4j.LoggerFactory;
 @NonNullByDefault
 public class ShellyBluApi extends Shelly2ApiRpc {
     private final Logger logger = LoggerFactory.getLogger(ShellyBluApi.class);
-    private boolean connected; // true = BLU devices has connected
+    private volatile boolean connected; // true = BLU devices has connected
     private ShellySettingsStatus deviceStatus = new ShellySettingsStatus();
+    private final Object pidLock = new Object();
     private int lastPid = -1;
     private static final int PID_CYCLE_TRESHOLD = 50;
     private long lastTimeStampPacket = 0;
     private static final int PACKET_TIMESTAMP_TRESHOLD = 10;
+    private static final String[] COMPASS_POINTS = { "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW",
+            "WSW", "W", "WNW", "NW", "NNW" };
+    private @Nullable Integer warnedDataVersion;
+    private boolean warnedDataVersionSet;
+    private final LocationProvider locationProvider;
 
     /**
      * Regular constructor - called by Thing handler
@@ -85,10 +103,14 @@ public class ShellyBluApi extends Shelly2ApiRpc {
      * @param thingTable Table of known things (build at runtime)
      * @param thing Thing Handler (ThingHandlerInterface)
      * @param scheduler the {@link ScheduledExecutorService} to use for scheduling.
+     * @param locationProvider openHAB's system location service, used as a fallback to derive the WS90
+     *            station altitude when {@code altitude} is not manually configured
      */
     public ShellyBluApi(String thingName, ShellyThingTable thingTable, ShellyThingInterface thing,
-            ShellyApiConfiguration config, WebSocketClient webSocketClient, ScheduledExecutorService scheduler) {
+            ShellyApiConfiguration config, WebSocketClient webSocketClient, ScheduledExecutorService scheduler,
+            LocationProvider locationProvider) {
         super(thingName, thingTable, thing, config, webSocketClient, scheduler);
+        this.locationProvider = locationProvider;
 
         ThingTypeUID uid = thing.getThing().getThingTypeUID();
         profile.initializeInputs(uid, SHELLY_BTNT_MOMENTARY);
@@ -97,10 +119,17 @@ public class ShellyBluApi extends Shelly2ApiRpc {
 
     @Override
     public void initialize() {
+        reattachThing();
         if (!initialized) {
             connected = false;
             initialized = true;
         }
+    }
+
+    @Override
+    public void close() {
+        connected = false; // the next advertisement has to bring the thing back online
+        super.close();
     }
 
     @Override
@@ -189,127 +218,188 @@ public class ShellyBluApi extends Shelly2ApiRpc {
                 t.restartWatchdog();
             }
 
-            for (Shelly2NotifyEvent e : message.params.events) {
+            Shelly2NotifyEventData params = message.params;
+            ArrayList<Shelly2NotifyEvent> events = params != null ? params.events : null;
+            if (events == null) {
+                logger.debug("{}: Malformed event data: {}", thingName, eventJSON);
+                return;
+            }
+            for (Shelly2NotifyEvent e : events) {
                 String event = getString(e.event);
+                Shelly2NotifyBluEventData blu = event.startsWith(SHELLY2_EVENT_BLUPREFIX) ? e.getBluData(gson) : null;
+                @Nullable
+                String decodedAlarmCode = null;
+                if (blu != null && blu.raw != null) {
+                    blu = decodeRawBTHomeData(blu);
+                    decodedAlarmCode = blu.alarmCode;
+                }
                 if (event.startsWith(SHELLY2_EVENT_BLUPREFIX)) {
-                    logger.debug("{}: BLU event {} received from address {}, pid={} (JSON={})", thingName, event,
-                            getString(e.blu.addr), getInteger(e.blu.pid), eventJSON);
-                    if (e.blu.pid != null) {
-                        long epochNow = Instant.now().getEpochSecond();
-                        int pid = e.blu.pid;
-                        if (lastPid != -1 && pid < (lastPid - PID_CYCLE_TRESHOLD)) {
-                            logger.debug(
-                                    "{}: Received pid {} is so low that a new cycle has probably begun since lastPID={}",
-                                    thingName, pid, lastPid);
-                        } else if (pid <= lastPid && epochNow - lastTimeStampPacket > PACKET_TIMESTAMP_TRESHOLD) {
-                            logger.debug(
-                                    "{}: Received pid {} is too low, but received more than {} sec. after lastPID={}. A new cycle has thus probably begun",
-                                    thingName, pid, PACKET_TIMESTAMP_TRESHOLD, lastPid);
-                        } else if (pid <= lastPid) {
-                            logger.debug("{}: Duplicate packet for pid {} received, ignore", thingName, pid);
-                            break;
-                        }
-                        lastPid = pid;
-                        lastTimeStampPacket = epochNow;
+                    if (blu != null) {
+                        logger.debug("{}: BLU event {} received from address {}, pid={} (JSON={})", thingName, event,
+                                getString(blu.addr), getInteger(blu.pid), eventJSON);
                     }
-                    getThing().getProfile().gateway = message.src;
+                    Integer bluPid = blu != null ? blu.pid : null;
+                    if (bluPid != null && isDuplicatePacket(bluPid)) {
+                        break;
+                    }
+                    getThing().getProfile().gateway = getString(message.src);
+                }
+                if (decodedAlarmCode != null) {
+                    t.postEvent(decodedAlarmCode, false);
                 }
 
                 switch (event) {
                     case SHELLY2_EVENT_BLUSCAN:
-                        if (e.blu == null || e.blu.addr == null) {
+                        if (blu == null || blu.addr == null) {
                             logger.debug("{}: Inconsistent BLU scan result ignored: {}", thingName,
                                     gson.toJson(message));
                             break;
                         }
-                        if (e.blu.name != null) {
-                            profile.settings.name = ShellyThingCreator.getBluServiceName(e.blu.name, e.blu.addr);
-                            logger.debug("{}: BLU Device {} discovered, mapped to serviceName {}", thingName,
-                                    e.blu.name, profile.settings.name);
+                        if (blu.name != null) {
+                            String scanName = getString(blu.name);
+                            profile.settings.name = ShellyThingCreator.getBluServiceName(scanName, getString(blu.addr));
+                            logger.debug("{}: BLU Device {} discovered, mapped to serviceName {}", thingName, scanName,
+                                    profile.settings.name);
                         }
                         break;
                     case SHELLY2_EVENT_BLUDATA:
-                        if (e.blu == null || e.blu.addr == null || e.blu.pid == null) {
+                        if (blu == null || blu.addr == null || blu.pid == null) {
                             logger.debug("{}: Inconsistent BLU packet ignored: {}", thingName, gson.toJson(message));
                             break;
                         }
 
-                        initializeSensorData(sensorData, e.blu);
-                        if (e.blu.battery != null) {
-                            sensorData.bat.value = (double) e.blu.battery;
+                        initializeSensorData(sensorData, blu);
+                        Integer battery = blu.battery;
+                        if (battery != null) {
+                            sensorData.bat.value = (double) battery;
                         }
-                        if (e.blu.batteryLow != null) {
-                            sensorData.bat.batteryLow = e.blu.batteryLow == 1;
+                        if (blu.batteryLow != null) {
+                            sensorData.bat.batteryLow = blu.batteryLow == 1;
                         }
-                        if (e.blu.rssi != null) {
-                            deviceStatus.wifiSta.rssi = e.blu.rssi;
+                        if (blu.rssi != null) {
+                            deviceStatus.wifiSta.rssi = blu.rssi;
                         }
-                        if (e.blu.windowState != null) {
-                            sensorData.sensor.state = e.blu.windowState == 1 ? SHELLY_API_DWSTATE_OPEN
+                        if (blu.windowState != null) {
+                            sensorData.sensor.state = blu.windowState == 1 ? SHELLY_API_DWSTATE_OPEN
                                     : SHELLY_API_DWSTATE_CLOSE;
                         }
-                        if (e.blu.illuminance != null) {
+                        Integer illuminance = blu.illuminance;
+                        if (illuminance != null) {
                             sensorData.lux.isValid = true;
-                            sensorData.lux.value = (double) e.blu.illuminance;
+                            sensorData.lux.value = (double) illuminance;
                         }
-                        if (e.blu.lightLevel != null) {
+                        if (blu.lightLevel != null) {
                             sensorData.lux.isValid = true;
-                            int ll = getInteger(e.blu.lightLevel);
+                            int ll = getInteger(blu.lightLevel);
                             sensorData.lux.illumination = ll == 0 ? "dark"
                                     : ll == 1 ? "twilight" : ll == 2 ? "bright" : "unknown";
                         }
-                        if (e.blu.temperatures != null) {
-                            if (e.blu.temperatures.length == 1) {
+                        Double[] temperatures = blu.temperatures;
+                        if (temperatures != null) {
+                            if (temperatures.length == 1) {
                                 sensorData.tmp.units = SHELLY_TEMP_CELSIUS;
                                 sensorData.tmp.isValid = true;
-                                sensorData.tmp.tC = e.blu.temperatures[0];
+                                sensorData.tmp.tC = temperatures[0];
                             }
                             // BLU TRV reports current temp and target temp
                             // However, we don't support BLU TRV yet, so ignore
                         }
-                        if (e.blu.humidity != null) {
-                            sensorData.hum.value = e.blu.humidity;
+                        if (blu.humidity != null) {
+                            sensorData.hum.value = blu.humidity;
                         }
-                        if (e.blu.motionState != null) {
-                            sensorData.sensor.motion = e.blu.motionState == 1;
+                        if (blu.motionState != null) {
+                            sensorData.sensor.motion = blu.motionState == 1;
                         }
-                        if (e.blu.rotations != null) {
-                            if (e.blu.rotations.length == 1) { // BLU DW
-                                sensorData.accel.tilt = e.blu.rotations[0].intValue();
-                            } else if (e.blu.rotations.length == 3) { // BLU Remote
-                                sensorData.rotationX = getDouble(e.blu.rotations[0]);
-                                sensorData.rotationY = getDouble(e.blu.rotations[1]);
-                                sensorData.rotationZ = getDouble(e.blu.rotations[2]);
+                        Double[] rotations = blu.rotations;
+                        if (rotations != null) {
+                            if (rotations.length == 1) { // BLU DW
+                                sensorData.accel.tilt = getDouble(rotations[0]).intValue();
+                            } else if (rotations.length == 3) { // BLU Remote
+                                sensorData.rotationX = getDouble(rotations[0]);
+                                sensorData.rotationY = getDouble(rotations[1]);
+                                sensorData.rotationZ = getDouble(rotations[2]);
                             }
                         }
-                        if (e.blu.dimmer != null) {
-                            if (e.blu.dimmer.direction != null) {
-                                sensorData.direction = e.blu.dimmer.direction == 1 ? "up" : "down";
+                        Shelly2NotifyBluEventDimmer dimmer = blu.dimmer;
+                        if (dimmer != null) {
+                            if (dimmer.direction != null) {
+                                sensorData.direction = dimmer.direction == 1 ? "up" : "down";
                             }
-                            if (e.blu.dimmer.steps != null && e.blu.dimmer.steps != 0) {
-                                sensorData.steps = getInteger(e.blu.dimmer.steps); // 0-based
+                            if (dimmer.steps != null && dimmer.steps != 0) {
+                                sensorData.steps = getInteger(dimmer.steps); // 0-based
                             }
                         }
-                        if (e.blu.channel != null) { // BLU Remote
-                            sensorData.channel = e.blu.channel;
+                        if (blu.channel != null) { // BLU Remote
+                            sensorData.channel = blu.channel;
                         }
-                        if (e.blu.vibration != null) {
-                            sensorData.sensor.vibration = getInteger(e.blu.vibration) != 0;
+                        if (blu.vibration != null) {
+                            sensorData.sensor.vibration = getInteger(blu.vibration) != 0;
                         }
-                        if (e.blu.distance != null) {
-                            sensorData.distance = e.blu.distance;
+                        if (blu.distance != null) {
+                            sensorData.distance = blu.distance;
                         }
-                        if (e.blu.firmware32 != null) {
-                            profile.fwVersion = getFirmwareVersion(e.blu.firmware32);
+                        if (blu.rain != null) {
+                            sensorData.rain = getDouble(blu.rain) > 0;
+                        }
+                        // BTHome sends the WS90's Speed object twice per packet: average speed, then gust speed
+                        Double[] speeds = blu.speeds;
+                        if (speeds != null && speeds.length >= 1) {
+                            sensorData.windSpeed = speeds[0];
+                            if (speeds.length >= 2) {
+                                sensorData.gustSpeed = speeds[1];
+                            }
+                        }
+                        // BTHome sends the WS90's Direction object twice per packet: wind direction, then gust
+                        // direction (the gust direction is not exposed - the device reports the same value as the
+                        // wind direction, so it carries no extra information)
+                        Double[] directions = blu.directions;
+                        if (directions != null && directions.length >= 1) {
+                            Double direction = directions[0];
+                            sensorData.windDirection = direction;
+                            sensorData.windDirectionStr = direction != null ? windDirectionLabel(direction) : null;
+                        }
+                        if (blu.uvIndex != null) {
+                            sensorData.uvIndex = blu.uvIndex;
+                        }
+                        if (blu.pressure != null) {
+                            sensorData.pressure = blu.pressure;
+                        }
+                        if (blu.dewPoint != null) {
+                            sensorData.dewPoint = blu.dewPoint;
+                        }
+                        if (blu.precipitation != null) {
+                            sensorData.precipitation = blu.precipitation;
+                        }
+                        if (blu.capacitorVoltage != null) {
+                            sensorData.capacitorVoltage = blu.capacitorVoltage;
+                        }
+                        if (profile.isWS90) {
+                            ShellySensorTmp tmp = sensorData.tmp;
+                            ShellySensorHum hum = sensorData.hum;
+                            Double tC = tmp != null ? tmp.tC : null;
+                            Double rH = hum != null ? hum.value : null;
+                            Double windSpeed = sensorData.windSpeed;
+                            if (tC != null && rH != null && windSpeed != null) {
+                                sensorData.apparentTemp = apparentTemperature(tC, rH, windSpeed);
+                            }
+                            Double pressure = sensorData.pressure;
+                            if (pressure != null) {
+                                sensorData.seaLevelPressure = seaLevelPressure(pressure, tC,
+                                        resolveAltitude(t.getThingConfig().getAltitude()));
+                            }
+                        }
+                        Long firmware32 = blu.firmware32;
+                        if (firmware32 != null) {
+                            profile.fwVersion = getFirmwareVersion(firmware32);
                         }
 
-                        if (e.blu.buttons != null) {
-                            logger.trace("{}: Shelly BLU button events received: {}", thingName,
-                                    gson.toJson(e.blu.buttons));
-                            for (int bttnIdx = 0; bttnIdx < e.blu.buttons.length; bttnIdx++) {
-                                if (e.blu.buttons[bttnIdx] != 0) {
+                        Integer[] buttons = blu.buttons;
+                        if (buttons != null) {
+                            logger.trace("{}: Shelly BLU button events received: {}", thingName, gson.toJson(buttons));
+                            for (int bttnIdx = 0; bttnIdx < buttons.length; bttnIdx++) {
+                                if (buttons[bttnIdx] != 0) {
                                     ShellyInputState input = deviceStatus.inputs.get(bttnIdx);
-                                    String btnEvent = mapIntValue(MAP_BLU_INPUT_EVENT_TYPE, e.blu.buttons[bttnIdx]);
+                                    String btnEvent = mapIntValue(MAP_BLU_INPUT_EVENT_TYPE, buttons[bttnIdx]);
                                     if (!btnEvent.isEmpty()) {
                                         // ignore HOLDING events for counter and trigger
                                         if (!SHELLY_BTNEVENT_HOLDING.equals(btnEvent) || !profile.isMultiButton) {
@@ -317,8 +407,7 @@ public class ShellyBluApi extends Shelly2ApiRpc {
                                             input.eventCount++;
                                             String group = getProfile().getInputGroup(bttnIdx);
                                             String suffix = profile.getInputSuffix(bttnIdx);
-                                            logger.debug("{}: update to {}, pid={}", message.src, input.event,
-                                                    e.blu.pid);
+                                            logger.debug("{}: update to {}, pid={}", message.src, input.event, blu.pid);
                                             t.updateChannel(group, CHANNEL_STATUS_EVENTTYPE + suffix,
                                                     getStringType(input.event));
                                             t.updateChannel(group, CHANNEL_STATUS_EVENTCOUNT + suffix,
@@ -326,15 +415,24 @@ public class ShellyBluApi extends Shelly2ApiRpc {
                                             t.triggerButton(profile.getInputGroup(bttnIdx), bttnIdx, input.event);
                                         } else {
                                             logger.debug("{}: Ignore button event HOLDING, pid={}", message.src,
-                                                    e.blu.pid);
+                                                    blu.pid);
                                         }
                                         deviceStatus.inputs.set(bttnIdx, input);
                                     }
                                 }
                             }
                         }
+                        addChannelsForNewSensorValues(t);
                         ShellyComponents.updateDeviceStatus(t, deviceStatus);
                         ShellyComponents.updateSensors(getThing(), deviceStatus);
+                        break;
+                    case SHELLY2_EVENT_BLUALARM:
+                        String alarmCode = blu != null ? blu.alarmCode : null;
+                        if (blu == null || blu.addr == null || alarmCode == null) {
+                            logger.debug("{}: Inconsistent BLU alarm ignored: {}", thingName, gson.toJson(message));
+                            break;
+                        }
+                        t.postEvent(alarmCode, false);
                         break;
                     default:
                         super.onNotifyEvent(eventJSON);
@@ -343,6 +441,69 @@ public class ShellyBluApi extends Shelly2ApiRpc {
         } catch (ShellyApiException e) {
             logger.debug("{}: Unable to process event", thingName, e);
             t.incProtErrors();
+        }
+    }
+
+    /**
+     * Checks the packet id against the last accepted one and records it when accepted.
+     * Several gateways may forward the same packet concurrently on their own WebSocket threads.
+     *
+     * @param pid packet id of the received BLU event
+     * @return true if the packet was already processed
+     */
+    private boolean isDuplicatePacket(int pid) {
+        synchronized (pidLock) {
+            long epochNow = Instant.now().getEpochSecond();
+            if (lastPid != -1 && pid < (lastPid - PID_CYCLE_TRESHOLD)) {
+                logger.debug("{}: Received pid {} is so low that a new cycle has probably begun since lastPID={}",
+                        thingName, pid, lastPid);
+            } else if (pid <= lastPid && epochNow - lastTimeStampPacket > PACKET_TIMESTAMP_TRESHOLD) {
+                logger.debug(
+                        "{}: Received pid {} is too low, but received more than {} sec. after lastPID={}. A new cycle has thus probably begun",
+                        thingName, pid, PACKET_TIMESTAMP_TRESHOLD, lastPid);
+            } else if (pid <= lastPid) {
+                logger.debug("{}: Duplicate packet for pid {} received, ignore", thingName, pid);
+                return true;
+            }
+            lastPid = pid;
+            lastTimeStampPacket = epochNow;
+            return false;
+        }
+    }
+
+    /**
+     * Decodes the raw BTHome payload forwarded by {@code oh-blu-scanner.js} and merges the result onto
+     * {@code blu}'s own fields via Gson.
+     *
+     * @param blu event data with a non-null {@code raw} field
+     * @return {@code blu} merged with the decoded fields, or unchanged if decoding/merging failed
+     */
+    private Shelly2NotifyBluEventData decodeRawBTHomeData(Shelly2NotifyBluEventData blu) {
+        String raw = blu.raw;
+        if (raw == null) {
+            return blu;
+        }
+        Integer version = blu.dataVersion;
+        if ((version == null || version != BTHomeDecoder.SCRIPT_DATA_VERSION)
+                && (!warnedDataVersionSet || !Objects.equals(version, warnedDataVersion))) {
+            logger.warn(
+                    "{}: BLU event data version {} doesn't match the binding's expected version {}; the installed oh-blu-scanner.js might be outdated or a custom override, decoding could be incomplete",
+                    thingName, version, BTHomeDecoder.SCRIPT_DATA_VERSION);
+            warnedDataVersion = version;
+            warnedDataVersionSet = true;
+        }
+        JsonObject decoded = BTHomeDecoder.decode(raw);
+        JsonObject merged = gson.toJsonTree(blu).getAsJsonObject();
+        for (Map.Entry<String, JsonElement> entry : decoded.entrySet()) {
+            merged.add(entry.getKey(), entry.getValue());
+        }
+        try {
+            Shelly2NotifyBluEventData result = gson.fromJson(merged, Shelly2NotifyBluEventData.class);
+            return result != null ? result : blu;
+        } catch (JsonSyntaxException | NumberFormatException e) {
+            logger.warn("{}: Unable to merge decoded BTHome data {} onto event, keeping original event", thingName,
+                    decoded, e);
+            return blu;
         }
     }
 
@@ -369,6 +530,15 @@ public class ShellyBluApi extends Shelly2ApiRpc {
         }
     }
 
+    /**
+     * BLU packets don't all carry the same values (e.g. a battery-only packet), so add a sensor channel as soon as its
+     * value shows up for the first time instead of deciding once on the first packet
+     */
+    private void addChannelsForNewSensorValues(ShellyBluHandler t) {
+        t.updateThingChannels(Map.of(),
+                ShellyChannelDefinitions.createSensorChannels(t.getThing(), t.getProfile(), sensorData));
+    }
+
     private String getFirmwareVersion(Long firmware) {
         // BTHome knows a 24 and 32 bit format. I want to strip off the first digit on 24 bit
         // 32-bit: 0x01001700 -> 1.0.23.0 - GA of 1.0.23
@@ -383,5 +553,42 @@ public class ShellyBluApi extends Shelly2ApiRpc {
                 digit2 + "." + digit3 + "." + digit4; // 24 bit
         logger.debug("{}: Detected firmware version: {}", thingName, strFirmware);
         return strFirmware;
+    }
+
+    /** Maps a wind direction in degrees to a 16-point compass rose label, e.g. "NNE". */
+    static String windDirectionLabel(double degrees) {
+        int idx = (int) Math.floor((((degrees % 360) + 360) % 360 + 11.25) / 22.5) % 16;
+        return COMPASS_POINTS[idx];
+    }
+
+    /**
+     * Steadman Apparent Temperature (Australian Bureau of Meteorology), applied continuously so the result never
+     * jumps at a threshold. Takes °C, % and m/s, returns °C.
+     */
+    static double apparentTemperature(double tC, double rH, double windMs) {
+        double e = (rH / 100.0) * 6.105 * Math.exp(17.27 * tC / (237.7 + tC));
+        return tC + 0.33 * e - 0.70 * windMs - 4.00;
+    }
+
+    /**
+     * Reduces station pressure (hPa) to sea level (QNH) via the international barometric formula, so readings from
+     * stations at different altitudes are comparable. Temperature defaults to 15°C when unavailable.
+     */
+    static double seaLevelPressure(double stationHpa, @Nullable Double tC, int altitudeM) {
+        if (altitudeM == 0) {
+            return stationHpa;
+        }
+        double lapseRate = 0.0065; // K/m
+        double t0K = (tC != null ? tC : 15.0) + 273.15;
+        return stationHpa * Math.pow(1 - (lapseRate * altitudeM) / (t0K + lapseRate * altitudeM / 2.0), -5.255);
+    }
+
+    /** Falls back to openHAB's system location when the thing's altitude is not configured. */
+    private int resolveAltitude(int configuredAltitudeM) {
+        if (configuredAltitudeM != 0) {
+            return configuredAltitudeM;
+        }
+        PointType location = locationProvider.getLocation();
+        return location != null ? location.getAltitude().intValue() : 0;
     }
 }

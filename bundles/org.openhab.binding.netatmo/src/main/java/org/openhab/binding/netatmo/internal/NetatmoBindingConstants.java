@@ -34,6 +34,7 @@ public class NetatmoBindingConstants {
     public static final String PROPERTY_TIMEZONE = "timezone";
     public static final String PROPERTY_FEATURE = "feature";
     public static final String PROPERTY_THING_TYPE_VERSION = "thingTypeVersion";
+    public static final String PROPERTY_PROBING = "probing";
 
     // Channel group ids
     public static final String GROUP_LAST_EVENT = "last-event";
@@ -158,4 +159,6 @@ public class NetatmoBindingConstants {
     public static final String CHANNEL_SETPOINT_DURATION = "setpoint-duration";
     public static final String CHANNEL_FLOODLIGHT = "floodlight";
     public static final String CHANNEL_REQUEST_COUNT = "request-count";
+    public static final String CHANNEL_HOOK_SET = "hook-set";
+    public static final String CHANNEL_PUSH_MODE = "push-mode";
 }

@@ -27,6 +27,7 @@ import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 import org.openhab.binding.solarman.internal.defmodel.Lookup;
 import org.openhab.binding.solarman.internal.defmodel.ParameterItem;
+import org.openhab.binding.solarman.internal.defmodel.Validation;
 import org.openhab.binding.solarman.internal.enums.IntegerValueType;
 import org.openhab.binding.solarman.internal.modbus.SolarmanLoggerConnection;
 import org.openhab.binding.solarman.internal.modbus.SolarmanLoggerConnector;
@@ -52,7 +53,7 @@ import org.slf4j.LoggerFactory;
 public class SolarmanRegisterUpdater {
     private static final Logger logger = LoggerFactory.getLogger(SolarmanRegisterUpdater.class);
 
-    private static final Pattern TIME_PATTERN = Pattern.compile("^([0-1][0-9])|(2[0-3]):[0-5][0-9]");
+    private static final Pattern TIME_PATTERN = Pattern.compile("^([01][0-9]|2[0-3]):([0-5][0-9])$");
 
     private final SolarmanLoggerConnector solarmanLoggerConnector;
     private final SolarmanProtocol solarmanProtocol;
@@ -71,12 +72,7 @@ public class SolarmanRegisterUpdater {
                         return false;
                     }
 
-                    final int firstRegister = registers.getFirst();
-                    int i = 0;
-                    while (i < registers.size() && registers.get(i) == firstRegister + i) {
-                        i++;
-                    }
-                    if (i != registers.size()) {
+                    if (!areConsecutive(registers)) {
                         logger.warn("Writeable channel {} should have consecutive registers, skipping", e.getValue());
                         return false;
                     }
@@ -138,37 +134,98 @@ public class SolarmanRegisterUpdater {
             }
         };
 
-        if (decimalValue != null) {
+        if (decimalValue != null && isWithinValidation(channelUID, channelToUpdate, decimalValue)) {
             long value = convertNumericValue(decimalValue, channelToUpdate.getOffset(), channelToUpdate.getScale())
                     .longValue();
             if (IntegerValueType.UNSIGNED == integerValueType) {
                 long mask = (1L << (size * 8)) - 1;
                 value = value & mask;
             }
-            ByteBuffer buffer = ByteBuffer.allocate(size);
-            switch (size) {
-                case Short.BYTES -> buffer.putShort((short) value);
-                case Integer.BYTES -> buffer.putInt((int) value);
-                case Long.BYTES -> buffer.putLong(value);
+            final int registerCount = size / Short.BYTES;
+            final List<Integer> registers = channelToUpdate.getRegisters();
+            if (registers.size() < registerCount) {
+                logger.warn("Channel '{}' needs {} registers for rule {}, but only {} are defined, not writing",
+                        channelUID, registerCount, channelToUpdate.getRule(), registers.size());
+                return;
             }
-            byte[] data = buffer.array();
-            writeRegisters(channelToUpdate.getRegisters().getFirst(), size / 2, data);
+            // Same word order as reading (SolarmanChannelUpdater): the first register in the list holds the least
+            // significant word. The list may be ascending or descending, the words are sent in address order.
+            final int[] words = new int[registerCount];
+            for (int i = 0; i < registerCount; i++) {
+                words[i] = (int) ((value >> (Short.SIZE * i)) & 0xFFFF);
+            }
+            writeWords(registers.subList(0, registerCount), words);
         }
     }
 
     private void updateStringRegisters(ChannelUID channelUID, ParameterItem channelToUpdate, Command command) {
         if (command instanceof StringType stringType) {
-            String string = stringType.toString();
-            int length = (string.length() + 1) / 2 * 2;
-            byte[] data = ByteBuffer.allocate(length).put(string.getBytes(StandardCharsets.UTF_8)).array();
-            writeRegisters(channelToUpdate.getRegisters().getFirst(), length / 2, data);
+            final byte[] bytes = stringType.toString().getBytes(StandardCharsets.UTF_8);
+            final List<Integer> registers = channelToUpdate.getRegisters();
+            int registerCount = (bytes.length + 1) / 2;
+            if (registerCount > registers.size()) {
+                logger.warn(
+                        "String for channel '{}' needs {} registers, but only {} are defined. Data will be truncated!",
+                        channelUID, registerCount, registers.size());
+                registerCount = registers.size();
+            }
+            // Same order as reading (SolarmanChannelUpdater): two characters per register, starting with the first
+            // register in the list. The list may be ascending or descending, the words are sent in address order.
+            final byte[] data = ByteBuffer.allocate(registerCount * Short.BYTES)
+                    .put(bytes, 0, Math.min(bytes.length, registerCount * Short.BYTES)).array();
+            final int[] words = new int[registerCount];
+            for (int i = 0; i < registerCount; i++) {
+                words[i] = ((data[2 * i] & 0xFF) << 8) | (data[2 * i + 1] & 0xFF);
+            }
+            writeWords(registers.subList(0, registerCount), words);
         } else {
             logUnexpectedCommand(channelUID, command);
         }
     }
 
+    /**
+     * Writes all registers of the channel in one request. The command uses the format of the channel state, e.g.
+     * {@code [0x0000,0x1388,0x0000,0x0000]}: one 16 bit value per register (hexadecimal with 0x prefix or decimal,
+     * brackets optional), the first value belongs to the last register in the channel's register list.
+     */
     private void updateRawRegisters(ChannelUID channelUID, ParameterItem channelToUpdate, Command command) {
-        logger.warn("Writing Raw to logger is not implemented yet");
+        if (!(command instanceof StringType stringType)) {
+            logUnexpectedCommand(channelUID, command);
+            return;
+        }
+
+        String raw = stringType.toString().trim();
+        if (raw.startsWith("[") && raw.endsWith("]")) {
+            raw = raw.substring(1, raw.length() - 1);
+        }
+        final String[] tokens = raw.split(",");
+        final List<Integer> registers = channelToUpdate.getRegisters();
+        if (tokens.length != registers.size()) {
+            logger.warn("Received {} values for channel '{}', but it has {} registers, not writing", tokens.length,
+                    channelUID, registers.size());
+            return;
+        }
+
+        final int[] words = new int[tokens.length];
+        for (int i = 0; i < tokens.length; i++) {
+            final String token = tokens[i].trim();
+            final int word;
+            try {
+                word = token.toLowerCase().startsWith("0x") ? Integer.parseInt(token.substring(2), 16)
+                        : Integer.parseInt(token);
+            } catch (NumberFormatException e) {
+                logger.warn("Received value '{}' for channel '{}' is not a number, not writing", token, channelUID);
+                return;
+            }
+            if (word < Short.MIN_VALUE || word > 0xFFFF) {
+                logger.warn("Received value '{}' for channel '{}' does not fit into a register, not writing", token,
+                        channelUID);
+                return;
+            }
+            // the state lists the registers in reverse order, see SolarmanChannelUpdater
+            words[tokens.length - 1 - i] = word & 0xFFFF;
+        }
+        writeWords(registers, words);
     }
 
     private void updateVersionRegisters(ChannelUID channelUID, ParameterItem channelToUpdate, Command command) {
@@ -184,8 +241,8 @@ public class SolarmanRegisterUpdater {
             String timeString = string.toString();
             final Matcher timeMatcher = TIME_PATTERN.matcher(timeString);
             if (timeMatcher.matches()) {
-                final int hour = Integer.parseInt(timeString.substring(0, 2));
-                final int minute = Integer.parseInt(timeString.substring(3, 5));
+                final int hour = Integer.parseInt(timeMatcher.group(1));
+                final int minute = Integer.parseInt(timeMatcher.group(2));
                 final short value = (short) (hour * 100 + minute);
                 byte[] data = ByteBuffer.allocate(2).putShort(value).array();
                 writeRegisters(channelToUpdate.getRegisters().getFirst(), 1, data);
@@ -197,10 +254,59 @@ public class SolarmanRegisterUpdater {
         }
     }
 
+    private boolean isWithinValidation(ChannelUID channelUID, ParameterItem channelToUpdate, DecimalType value) {
+        final Validation validation = channelToUpdate.getValidation();
+        if (validation == null) {
+            return true;
+        }
+
+        final BigDecimal min = validation.getMin();
+        final BigDecimal max = validation.getMax();
+        final BigDecimal decimal = value.toBigDecimal();
+        if ((min != null && decimal.compareTo(min) < 0) || (max != null && decimal.compareTo(max) > 0)) {
+            logger.warn("Value {} for channel '{}' is outside the allowed range [{}, {}], not writing",
+                    decimal.toPlainString(), channelUID, min != null ? min.toPlainString() : "-",
+                    max != null ? max.toPlainString() : "-");
+            return false;
+        }
+        return true;
+    }
+
     private BigDecimal convertNumericValue(DecimalType decimal, @Nullable BigDecimal offset,
             @Nullable BigDecimal scale) {
         return decimal.toBigDecimal().divide(scale != null ? scale : BigDecimal.ONE, RoundingMode.HALF_UP)
                 .add(offset != null ? offset : BigDecimal.ZERO);
+    }
+
+    private static boolean areConsecutive(List<Integer> registers) {
+        if (registers.size() < 2) {
+            return true;
+        }
+        final int step = registers.get(1) - registers.getFirst();
+        if (step != 1 && step != -1) {
+            return false;
+        }
+        for (int i = 1; i < registers.size(); i++) {
+            if (registers.get(i) != registers.getFirst() + step * i) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Writes {@code words[i]} to {@code registers.get(i)} in one request starting at the lowest register address.
+     */
+    private void writeWords(List<Integer> registers, int[] words) {
+        if (words.length == 0) {
+            return;
+        }
+        final boolean descending = registers.size() > 1 && registers.get(1) < registers.getFirst();
+        final ByteBuffer buffer = ByteBuffer.allocate(words.length * Short.BYTES);
+        for (int i = 0; i < words.length; i++) {
+            buffer.putShort((short) words[descending ? words.length - 1 - i : i]);
+        }
+        writeRegisters(descending ? registers.getLast() : registers.getFirst(), words.length, buffer.array());
     }
 
     private void writeRegisters(int firstRegister, int registerCount, byte[] data) {

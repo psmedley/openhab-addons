@@ -13,7 +13,6 @@
 package org.openhab.binding.plugwiseha.internal.handler;
 
 import static org.openhab.binding.plugwiseha.internal.PlugwiseHABindingConstants.*;
-import static org.openhab.core.thing.ThingStatus.OFFLINE;
 import static org.openhab.core.thing.ThingStatus.ONLINE;
 import static org.openhab.core.thing.ThingStatusDetail.*;
 
@@ -41,7 +40,6 @@ import org.openhab.binding.plugwiseha.internal.discovery.PlugwiseHADiscoveryServ
 import org.openhab.core.thing.Bridge;
 import org.openhab.core.thing.ChannelUID;
 import org.openhab.core.thing.Thing;
-import org.openhab.core.thing.ThingStatus;
 import org.openhab.core.thing.ThingTypeUID;
 import org.openhab.core.thing.binding.BaseBridgeHandler;
 import org.openhab.core.thing.binding.ThingHandler;
@@ -57,6 +55,7 @@ import org.slf4j.LoggerFactory;
  *
  * @author Bas van Wetten - Initial contribution
  * @author Leo Siepel - finish initial contribution
+ * @author Leo Siepel - Populate gateway properties during polling
  * 
  */
 
@@ -98,7 +97,7 @@ public class PlugwiseHABridgeHandler extends BaseBridgeHandler {
                         bridgeConfig.getUsername(), bridgeConfig.getsmileId(), bridgeConfig.getRefresh());
                 scheduleRefreshJob(bridgeConfig);
             } catch (PlugwiseHAException e) {
-                updateStatus(OFFLINE, CONFIGURATION_ERROR, e.getMessage());
+                updateStatus(CONFIGURATION_ERROR, e.getMessage());
             }
         } else {
             logger.warn("Invalid config for the Plugwise Home Automation bridge handler with config = {}",
@@ -144,7 +143,7 @@ public class PlugwiseHABridgeHandler extends BaseBridgeHandler {
      */
     private boolean checkConfig(PlugwiseHABridgeThingConfig bridgeConfig) {
         if (!bridgeConfig.isValid()) {
-            updateStatus(OFFLINE, CONFIGURATION_ERROR, STATUS_DESCRIPTION_CONFIGURATION_ERROR);
+            updateStatus(CONFIGURATION_ERROR, STATUS_DESCRIPTION_CONFIGURATION_ERROR);
             return false;
         } else {
             return true;
@@ -165,40 +164,34 @@ public class PlugwiseHABridgeHandler extends BaseBridgeHandler {
         try {
             this.logger.trace("Executing refresh job");
             refresh();
-
-            if (super.thing.getStatus() == ThingStatus.INITIALIZING) {
-                setBridgeProperties();
-            }
-
         } catch (PlugwiseHAInvalidHostException e) {
-            updateStatus(OFFLINE, CONFIGURATION_ERROR, STATUS_DESCRIPTION_INVALID_HOSTNAME);
+            updateStatus(CONFIGURATION_ERROR, STATUS_DESCRIPTION_INVALID_HOSTNAME);
         } catch (PlugwiseHAUnauthorizedException | PlugwiseHANotAuthorizedException e) {
-            updateStatus(OFFLINE, CONFIGURATION_ERROR, STATUS_DESCRIPTION_INVALID_CREDENTIALS);
+            updateStatus(CONFIGURATION_ERROR, STATUS_DESCRIPTION_INVALID_CREDENTIALS);
         } catch (PlugwiseHACommunicationException e) {
             this.logger.trace("Bridge encountered an error {}", e.getMessage(), e);
-            updateStatus(OFFLINE, COMMUNICATION_ERROR, STATUS_DESCRIPTION_COMMUNICATION_ERROR);
+            updateStatus(COMMUNICATION_ERROR, STATUS_DESCRIPTION_COMMUNICATION_ERROR);
         } catch (PlugwiseHATimeoutException e) {
             this.logger.trace("Bridge encountered an error {}", e.getMessage(), e);
-            updateStatus(OFFLINE, COMMUNICATION_ERROR, STATUS_DESCRIPTION_TIMEOUT);
+            updateStatus(COMMUNICATION_ERROR, STATUS_DESCRIPTION_TIMEOUT);
         } catch (PlugwiseHAException e) {
             this.logger.trace("Bridge encountered an error {}", e.getMessage(), e);
-            updateStatus(OFFLINE, COMMUNICATION_ERROR, e.getMessage());
+            updateStatus(COMMUNICATION_ERROR, e.getMessage());
         } catch (RuntimeException e) {
             this.logger.trace("Bridge encountered an error {}", e.getMessage(), e);
-            updateStatus(OFFLINE, COMMUNICATION_ERROR, e.getMessage());
+            updateStatus(COMMUNICATION_ERROR, e.getMessage());
         }
     }
 
     @SuppressWarnings("unchecked")
     private void refresh() throws PlugwiseHAException {
-        if (this.getController() != null) {
+        PlugwiseHAController controller = getController();
+        if (controller != null) {
             logger.debug("Refreshing the Plugwise Home Automation Controller {}", getThing().getUID());
 
-            PlugwiseHAController controller = this.getController();
-            if (controller != null) {
-                controller.refresh();
-                updateStatus(ONLINE);
-            }
+            controller.refresh();
+            setBridgeProperties(controller);
+            updateStatus(ONLINE);
 
             getThing().getThings().forEach((thing) -> {
                 ThingHandler thingHandler = thing.getHandler();
@@ -220,14 +213,10 @@ public class PlugwiseHABridgeHandler extends BaseBridgeHandler {
         }
     }
 
-    protected void setBridgeProperties() {
+    private void setBridgeProperties(PlugwiseHAController controller) {
         logger.debug("Setting bridge properties");
         try {
-            PlugwiseHAController controller = this.getController();
-            GatewayInfo localGatewayInfo = null;
-            if (controller != null) {
-                localGatewayInfo = controller.getGatewayInfo();
-            }
+            GatewayInfo localGatewayInfo = controller.getGatewayInfo();
 
             if (localGatewayInfo != null) {
                 Map<String, String> properties = editProperties();
@@ -250,7 +239,7 @@ public class PlugwiseHABridgeHandler extends BaseBridgeHandler {
                 updateProperties(properties);
             }
         } catch (PlugwiseHAException e) {
-            updateStatus(OFFLINE, COMMUNICATION_ERROR, STATUS_DESCRIPTION_COMMUNICATION_ERROR);
+            logger.debug("Unable to retrieve Plugwise Home Automation gateway properties: {}", e.getMessage());
         }
     }
 }

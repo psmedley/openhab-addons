@@ -15,6 +15,7 @@ package org.openhab.binding.ecovacs.internal.api;
 import java.util.List;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
+import org.eclipse.jdt.annotation.Nullable;
 import org.eclipse.jetty.client.HttpClient;
 import org.openhab.binding.ecovacs.internal.api.impl.EcovacsApiImpl;
 
@@ -27,7 +28,26 @@ public interface EcovacsApi {
         return new EcovacsApiImpl(httpClient, configuration);
     }
 
-    void loginAndGetAccessToken() throws EcovacsApiException, InterruptedException;
+    public record Credentials(String userId, String resource, String token, long expiryTimestampMs) {
+        public boolean isExpired() {
+            return System.currentTimeMillis() > expiryTimestampMs;
+        }
+    }
+
+    void testAndSetCredentials(Credentials creds) throws EcovacsApiException, InterruptedException;
+
+    Credentials refreshCredentials() throws EcovacsApiException, InterruptedException;
+
+    /**
+     * Starts the login procedure. If the server requires verification of the login,
+     * a verification code is sent via E-mail and {@code null} is returned.
+     *
+     * @return the credentials if no verification is required, {@code null} otherwise
+     */
+    @Nullable
+    Credentials startLoginAndRequestVerificationCode() throws EcovacsApiException, InterruptedException;
+
+    Credentials finishLogin(String verificationCode) throws EcovacsApiException, InterruptedException;
 
     List<EcovacsDevice> getDevices() throws EcovacsApiException, InterruptedException;
 }

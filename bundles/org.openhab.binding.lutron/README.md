@@ -1,3 +1,8 @@
+---
+children:
+  - ["doc/leapnotes", "Configuring LEAP Authentication"]
+---
+
 # Lutron Binding
 
 This binding integrates with [Lutron](https://www.lutron.com) lighting control and home automation systems.
@@ -94,8 +99,8 @@ If you have a system that supports both protocols, you must decide which you wis
 You should be aware of the following functional differences between the protocols:
 
 - Using LIP on Caseta you can’t receive notifications of occupancy group status changes (occupied/unoccupied/unknown), but using LEAP you can.
-- Conversely, LIP provides notifications of keypad key presses, while LEAP does not (as far as is currently known).
-This means that using ipbridge you can trigger rules and take actions on keypad key presses/releases, but using leapbridge you can’t.
+- Both protocols provide notifications of keypad button presses and releases, so you can trigger rules on button events using either bridge.
+On RadioRA 3 processors, LEAP also reports hold and multi-tap events, which fire the `LONG_PRESSED` and `DOUBLE_PRESSED` channel events.
 - Caseta and RA2 Select device discovery is supported via LEAP, but not via LIP.
 - The leapbridge is a bit more complicated to configure because LEAP uses an SSL connections and authenticates using certificates.
 - LIP is a publicly documented protocol, while LEAP is not. This means that Lutron could make a change that breaks LEAP support at any time.
@@ -272,29 +277,24 @@ Thing ogroup lrgroup [ integrationId=7 ]
 #### seeTouch and Hybrid seeTouch Keypads
 
 seeTouch and Hybrid seeTouch keypads are interfaced with using the **keypad** Thing.
-In addition to the usual `integrationId` parameter, it accepts `model` and `autorelease` parameters.
+In addition to the usual `integrationId` parameter, it accepts a `model` parameter.
 The `model` parameter should be set to the Lutron keypad model number.
 This will cause the handler to create only the appropriate channels for that particular keypad model.
 The default is "Generic", which will cause the handler to create all possible channels, some of which will likely not be appropriate for your model.
 
-The `autorelease` parameter is a boolean.
-Setting it to true will cause each button channel state to transition back to OFF (released) automatically after a going to ON when a button is pressed.
-Normally, a Lutron keypad will send a "pressed" event when a button is pressed, and a "released" event when it is released.
-The handler will set the button channel state to ON when it receives the "pressed" event, and "off" when it receives the "released" event.
-This allows you to take actions on both state changes.
-However, some integration applications such as Lutron Home+ only cause a "pressed" event to be generated when remotely "pressing" a button.
-A "release" is never sent, therefore the button channel would become "stuck" in the ON state.
-To prevent this the `autorelease` parameter defaults to true.
-If you do not use integration applications that exhibit this sort of anti-social behavior and you wish to trigger rules on both button press and release, you should set `autorelease` to false.
+A trigger channel _button[nn]_ is created for each button, and a state channel _led[nn]_ with item type Switch and category Light is created for each button indicator LED.
+Each button channel fires the `PRESSED` and `RELEASED` events as the physical button is pressed and released.
+Buttons programmed for hold or double-tap in the Lutron software additionally fire `LONG_PRESSED` and `DOUBLE_PRESSED` events.
+Because a hold-programmed button reports a hold instead of a release, a `RELEASED` event is fired immediately after `LONG_PRESSED` so that trigger profiles do not get stuck in the pressed state.
+This lets you trigger rules directly on button events without needing an intermediate Item (see the example below).
 
-The `autorelease` parameter also effects behavior when sending an ON command to a button channel to trigger a remote button press.
-If `autorelease` is set, the handler will send action "release" to the device component immediately after sending action "press".
-When the controller responds, the channel state will be transitioned back to OFF.
+If you prefer to drive an Item from a button, link the button channel to an Item using one of the built-in trigger [profiles](/docs/configuration/items.html#profiles), for example `system:rawbutton-toggle-switch` to toggle a Switch on each press, or `system:rawbutton-on-off-switch` to follow the button's pressed/released state.
 
-A channel _button[nn]_ with item type Switch and category Switch is created for each button, and a channel _led[nn]_ with item type Switch and category Light is created for each button indicator LED.
-You can monitor button channels for ON and OFF state changes to indicate button presses and releases, and send ON and OFF commands to remotely press and release buttons.
-Ditto for the indicator LED channels.
+For the LED channels you can monitor ON and OFF state changes and send ON and OFF commands to drive the indicator LEDs.
 Note, however, that version 11.6 or higher of the RadioRA 2 software may be required in order to drive keypad LED states, and then this may only be done on unbound buttons.
+
+Button channels are trigger channels and do not accept commands.
+To invoke keypad programming from openHAB where the Lutron system provides integration (phantom) buttons, use the **virtualkeypad** Thing; this requires assigning the programming to an integration button in the Lutron software.
 
 Component numbering: For button and LED layouts and numbering, see the Lutron Integration Protocol Guide (rev. AA) p.104 (<https://www.lutron.com/TechnicalDocumentLibrary/040249.pdf>).
 If you are having problems determining which channels have been created for a given keypad model, select the appropriate keypad Thing under Settings/Things in the Administration UI and click on the Channels tab.
@@ -305,7 +305,7 @@ Supported settings for `model` parameter: H1RLD, H2RLD, H3BSRL, H3S, H4S, H5BRL,
 Thing configuration file example:
 
 ```java
-Thing keypad entrykeypad [ integrationId=10, model="W7B" autorelease=true ]
+Thing keypad entrykeypad [ integrationId=10, model="W7B" ]
 ```
 
 Example rule triggered by a keypad button press:
@@ -313,7 +313,7 @@ Example rule triggered by a keypad button press:
 ```java
 rule ExampleScene
 when
-  Item entrykeypad_button4 received update ON
+  Channel "lutron:keypad:radiora2:entrykeypad:button4" triggered PRESSED
 then
   Library1_Brightness.sendCommand(OFF)
 end
@@ -322,7 +322,7 @@ end
 #### Tabletop seeTouch Keypads
 
 Tabletop seeTouch keypads use the **ttkeypad** Thing.
-It accepts the same `integrationId`, `model`, and `autorelease` parameters and creates the same channel types as the **keypad** Thing.
+It accepts the same `integrationId` and `model` parameters and creates the same channel types as the **keypad** Thing.
 See the **keypad** section above for a full discussion of configuration and use.
 
 Component numbering: For button and LED layouts and numbering, see the Lutron Integration Protocol Guide (rev. AA) p.110 (<https://www.lutron.com/TechnicalDocumentLibrary/040249.pdf>).
@@ -334,18 +334,18 @@ Supported settings for `model` parameter: T5RL, T10RL, T15RL, T5CRL, T10CRL, T15
 Thing configuration file example:
 
 ```java
-Thing ttkeypad bedroomkeypad [ integrationId=11, model="T10RL" autorelease=true ]
+Thing ttkeypad bedroomkeypad [ integrationId=11, model="T10RL" ]
 ```
 
 #### International seeTouch Keypads (HomeWorks QS)
 
 International seeTouch keypads used in the HomeWorks QS system use the **intlkeypad** Thing.
-It accepts the same `integrationId`, `model`, and `autorelease` parameters and creates the same button and LED channel types as the **keypad** Thing.
+It accepts the same `integrationId` and `model` parameters and creates the same button and LED channel types as the **keypad** Thing.
 See the **keypad** section above for a full discussion of configuration and use.
 
 To support this keypad's contact closure inputs, CCI channels named _cci1_ and _cci2_ are created with item type Contact and category Switch.
 They are marked as Advanced, so you will need to check "Show advanced" in order to see them listed in the Administration UI.
-They present ON/OFF states the same as a keypad button.
+They present OPEN/CLOSED states but do not accept commands since Contact items are read-only in openHAB.
 
 Component numbering: For button and LED layouts and numbering, see the Lutron Integration Protocol Guide (rev. AA) p.107 (<https://www.lutron.com/TechnicalDocumentLibrary/040249.pdf>).
 If you are having problems determining which channels have been created for a given keypad model, select the appropriate intlkeypad Thing under Settings/Things in the Administration UI and click on the Channels tab.
@@ -356,13 +356,13 @@ Supported settings for `model` parameter: 2B, 3B, 4B, 5BRL, 6BRL, 7BRL, 8BRL, 10
 Thing configuration file example:
 
 ```java
-Thing intlkeypad kitchenkeypad [ integrationId=15, model="10BRL" autorelease=true ]
+Thing intlkeypad kitchenkeypad [ integrationId=15, model="10BRL" ]
 ```
 
 #### Palladiom Keypads (HomeWorks QS)
 
 Palladiom keypads used in the HomeWorks QS system use the **palladiomkeypad** Thing.
-It accepts the same `integrationId`, `model`, and `autorelease` parameters and creates the same button and LED channel types as the **keypad** Thing.
+It accepts the same `integrationId` and `model` parameters and creates the same button and LED channel types as the **keypad** Thing.
 See the **keypad** section above for a full discussion of configuration and use.
 
 Component numbering: For button and LED layouts and numbering, see the Lutron Integration Protocol Guide (rev. AA) p.95 (<https://www.lutron.com/TechnicalDocumentLibrary/040249.pdf>).
@@ -374,14 +374,15 @@ Supported settings for `model` parameter: 2W, 3W, 4W, RW, 22W, 24W, 42W, 44W, 2R
 Thing configuration file example:
 
 ```java
-Thing palladiomkeypad kitchenkeypad [ integrationId=16, model="4W" autorelease=true ]
+Thing palladiomkeypad kitchenkeypad [ integrationId=16, model="4W" ]
 ```
 
 #### Pico Keypads
 
 Pico keypads use the **pico** Thing.
-It accepts the same `integrationId`, `model`, and `autorelease` parameters and creates the same channel types as the **keypad** and **ttkeypad** things.
+It accepts the same `integrationId` and `model` parameters and creates the same channel types as the **keypad** and **ttkeypad** things.
 The only difference is that no LED channels will be created, since Pico keypads have no indicator LEDs.
+Note that Pico keypads only report `PRESSED` and `RELEASED` events; they do not support hold or double-tap reporting.
 See the discussion above for a full discussion of configuration and use.
 
 Component numbering: For button layouts and numbering, see the Lutron Integration Protocol Guide (rev. AA) p.113 (<https://www.lutron.com/TechnicalDocumentLibrary/040249.pdf>).
@@ -393,7 +394,7 @@ Supported settings for `model` parameter: 2B, 2BRL, 3B, 3BRL, 4B, Generic (defau
 Thing configuration file example:
 
 ```java
-Thing pico hallpico [ integrationId=12, model="3BRL", autorelease=true ]
+Thing pico hallpico [ integrationId=12, model="3BRL" ]
 ```
 
 #### GRAFIK Eye QS Keypads (in RadioRA 2/HomeWorks QS systems)
@@ -406,13 +407,13 @@ In this configuration, the integrated dimmers will appear to openHAB as separate
 If your GRAFIK Eye is being used as a stand-alone device and is not integrated in to a RadioRA 2 or HomeWorks QS system, then _this is not the Thing you are looking for_.
 You should instead be using the **grafikeye** Thing (see below).
 
-The **grafikeyekeypad** Thing accepts the same `integrationId`, `model`, and `autorelease` parameters and creates the same button, LED, and CCI, channel types as the other keypad things (see above).
+The **grafikeyekeypad** Thing accepts the same `integrationId` and `model` parameters and creates the same button, LED, and CCI, channel types as the other keypad things (see above).
 The model parameter should be set to indicate whether there are zero, one, two, or three columns of buttons on the left side of the panel.
 Note that this count does not include the column of 5 scene buttons always found on the right side of the panel.
 
 To support the GRAFIK Eye's contact closure input, a CCI channel named _cci1_ will be created with item type Contact and category Switch.
 It is marked as Advanced, so you will need to check "Show advanced" in order to see it listed in the Administration UI.
-It presents ON/OFF states the same as a keypad button.
+It presents OPEN/CLOSED states but does not accept commands since Contact items are read-only in openHAB.
 
 Component numbering: The buttons and LEDs on the GRAFIK Eye are numbered top to bottom, starting with the 5 scene buttons in a column on the right side of the panel, and then proceeding with the columns of buttons (if any) on the left side of the panel, working left to right.
 If you are having problems determining which channels have been created for a given model setting, select the appropriate grafikeyekeypad Thing under Settings/Things in the Administration UI and click on the Channels tab.
@@ -423,7 +424,7 @@ Supported settings for `model` parameter: 0COL, 1COL, 2COL, 3COL (default)
 Thing configuration file example:
 
 ```java
-Thing lutron:grafikeyekeypad:theaterkeypad (lutron:ipbridge:radiora2) [ integrationId=12, model="3COL", autorelease="true" ]
+Thing lutron:grafikeyekeypad:theaterkeypad (lutron:ipbridge:radiora2) [ integrationId=12, model="3COL" ]
 ```
 
 #### Virtual Keypads
@@ -437,7 +438,14 @@ This allows you to trigger your defined scenes via the virtual keypad buttons.
 For this to work, the optional `model` parameter must be set to `Caseta`.
 When used with Caseta, no virtual indicator LED channels are created.
 
-The behavior of this binding is the same as the other keypad bindings, with the exception that the button and LED channels created have the Advanced flag set.
+Unlike the physical keypad Things, the button channels of the **virtualkeypad** Thing are Switch state channels rather than trigger channels, because their primary use is sending ON/OFF commands from openHAB to activate the programming assigned to the integration buttons.
+
+The `autorelease` parameter is a boolean that defaults to true.
+When an ON command is sent to a button channel, the handler sends a "press" action to the device, immediately followed by a "release" action if `autorelease` is set, and the channel state then transitions back to OFF.
+This prevents the button channel from becoming stuck in the ON state, since some integration applications only generate a "pressed" event and never send a "release".
+If you wish to control press and release separately, set `autorelease` to false and send an ON command for press and an OFF command for release.
+
+The button and LED channels created have the Advanced flag set.
 This means, among other things, that you will need to check "Show advanced" in order to see them listed in the Administration UI.
 
 In most cases the integrationId parameter should be set to 1.
@@ -456,19 +464,19 @@ The Lutron VCRX appears to openHAB as multiple devices.
 The 6 buttons (which can be activated remotely by HomeLink remote controls), 6 corresponding LEDs, and 4 contact closure inputs (CCIs) are handled by the **vcrx** Thing, which behaves like a keypad.
 The contact closure outputs (CCOs) have their own integration IDs and are handled by the **cco** Thing (see below).
 
-Supported options are `integrationId` and `autorelease`.
+The only supported option is `integrationId`.
 Supplying a model is not required, as there is only one model.
+The 6 buttons are exposed as trigger channels, the same as the **keypad** Thing (see above).
 
 To support the contact closure inputs, CCI channels named _cci[n]_ are created with item type Contact and category Switch.
 The VCRX security (Full/Flash) input controls both the cci1 and cci2 channels, while input connections 1 and 2 map to the cci3 and cci4 channels respectively.
 The cci channels are marked as Advanced, so you will need to check "Show advanced" in order to see them listed in the Administration UI.
 They present OPEN/CLOSED states but do not accept commands since Contact items are read-only in openHAB.
-Note that the `autorelease` option **does not** apply to CCI channels.
 
 Thing configuration file example:
 
 ```java
-Thing vcrx vcrx1 [ integrationId=13, autorelease=true ]
+Thing vcrx vcrx1 [ integrationId=13 ]
 ```
 
 #### QS IO Interface (HomeWorks QS)
@@ -497,15 +505,16 @@ It is handled by the **wci** Thing.
 The 8 button inputs appear to the HomeWorks system as normal keypad buttons.
 There are also 8 LEDs, although they are normally hidden and thus mainly useful for setup and diagnostics.
 
-Supported options are `integrationId` and `autorelease`.
+The only supported option is `integrationId`.
 Supplying a model is not required, as there is only one model.
+The 8 button inputs are exposed as trigger channels, the same as the **keypad** Thing (see above).
 
 See the Lutron documentation for more information.
 
 Thing configuration file example:
 
 ```java
-Thing wci specialkeypad [ integrationId=48, autorelease=true ]
+Thing wci specialkeypad [ integrationId=48 ]
 ```
 
 #### CCO Modules
@@ -685,7 +694,8 @@ The following is a summary of channels for all RadioRA 2 binding things:
 | occupancysensor     | occupancystatus   | Switch        | Occupancy sensor status                      |
 | ogroup              | groupstate        | String        | Occupancy group status                       |
 | cco                 | switchstatus      | Switch        | On/off status of the CCO                     |
-| keypads (all)       | button*           | Switch        | Keypad button                                |
+| keypads (physical)  | button*           | Trigger       | Keypad button events (PRESSED/RELEASED/LONG_PRESSED/DOUBLE_PRESSED) |
+| virtualkeypad       | button*           | Switch        | Virtual keypad button                        |
 | keypads(except pico)| led*              | Switch        | LED indicator for the associated button      |
 | vcrx                | cci*              | Contact       | Contact closure input on/off status          |
 | shade               | shadelevel        | Rollershutter | Level of the shade (100% = full open)        |
@@ -714,8 +724,9 @@ Appropriate channels will be created automatically by the keypad, ttkeypad, intl
 |occ. sensor|occupancystatus|OnOffType     |(_readonly_)                                           |
 |ogroup     |groupstate     |StringType    |"OCCUPIED","UNOCCUPIED","UNKNOWN" (_readonly_)         |
 |cco        |switchstatus   |OnOffType     |OnOffType, RefreshType                                 |
-|keypads    |button*        |OnOffType     |OnOffType                                              |
-|           |led*           |OnOffType     |OnOffType, RefreshType                                 |
+|keypads (physical)|button* |n/a           |(_none - trigger channels do not accept commands_)     |
+|virtualkeypad|button*      |OnOffType     |OnOffType                                              |
+|keypads    |led*           |OnOffType     |OnOffType, RefreshType                                 |
 |           |cci*           |OpenClosedType|(_readonly_)                                           |
 |shade      |shadelevel     |PercentType   |PercentType, UpDownType, StopMoveType.STOP, RefreshType|
 |blind      |blindliftlevel |PercentType   |PercentType, UpDownType, StopMoveType.STOP, RefreshType|
@@ -743,10 +754,10 @@ Bridge lutron:ipbridge:radiora2 [ ipAddress="192.168.1.123", user="lutron", pass
         Thing dimmer lrtorch "Torch Lamp" @ "Living Room" [ integrationId=44, fadeInTime=0.5, fadeOutTime=5 ]
         Thing dimmer lrspot [ integrationId=38, fadeInTime=0.5, fadeOutTime=5 ]
         Thing switch path [ integrationId=61 ]
-        Thing keypad entrykeypad [ integrationId=64, model="W7B", autorelease=true ]
-        Thing ttkeypad bedroomkeypad [ integrationId=28, model="T15RL", autorelease=true ]
-        Thing pico librarypico [ integrationId=71, model="3BRL", autorelease=true ]
-        Thing vcrx vcrx1 [ integrationId=34, autorelease=true ]
+        Thing keypad entrykeypad [ integrationId=64, model="W7B" ]
+        Thing ttkeypad bedroomkeypad [ integrationId=28, model="T15RL" ]
+        Thing pico librarypico [ integrationId=71, model="3BRL" ]
+        Thing vcrx vcrx1 [ integrationId=34 ]
         Thing cco garage1 [ integrationId=75, outputType="Pulsed", pulseLength=0.5 ]
         Thing shade libraryshade1 [ integrationId=66]
         Thing greenmode greenmode [ integrationId=22 ]
@@ -761,7 +772,7 @@ demo.items:
 Dimmer   LivingRm_TableLamp  "Table Lamp"      { channel="lutron:dimmer:radiora2:lrtable:lightlevel" }
 Switch   FrontYard_PathLight "Path Light"      { channel="lutron:switch:radiora2:path:switchstatus" }
 Switch   LaundryRm_Sensor    "Occ Sensor"      { channel="lutron:occupancysensor:radiora2:laundryocc:occupancystatus" }
-Switch   Entryway_Keypad_B1  "Keypad Button 1" { channel="lutron:keypad:radiora2:entrykeypad:button1" }
+Switch   Entryway_Keypad_B1  "Keypad Button 1" { channel="lutron:keypad:radiora2:entrykeypad:button1" [profile="system:rawbutton-toggle-switch"] }
 Switch   Entryway_Keypad_L1  "Keypad LED 1"    { channel="lutron:keypad:radiora2:entrykeypad:led1" }
 Contact  Vcrx1_CCI1          "Input 1"         { channel="lutron:vcrx:radiora2:vcrx1:cci1" }
 Switch   Garage_CCO1         "Garage Door"     { channel="lutron:cco:radiora2:garage1:switchstatus" }
@@ -858,25 +869,30 @@ Switch Phantom_Movie "Movie Scene" { channel="lutronradiora:phantomButton:chrono
 
 ## Legacy HomeWorks RS232 (Serial) Processors
 
-The binding supports legacy HomeWorks processors that interface with a Serial RS232 connection.
-To connect to such a system, you would need to use a RS232 -> USB adapter (assuming you don't have a serial port).
+The binding supports legacy HomeWorks processors that interface with a Serial RS232 connection, and processors with an Ethernet port (such as the 8 Series) that can be reached over telnet.
+To connect over RS232, you would need to use a RS232 -> USB adapter (assuming you don't have a serial port).
+Using the telnet connection leaves the processor's RS232 ports free, for example for the programming software.
 
 Please see [HomeWorks RS232 Protocol Guide](https://www.lutron.com/TechnicalDocumentLibrary/HWI%20RS232%20Protocol.pdf) for information on the protocol.
 
 ### HomeWorks RS232 Supported Things
 
-- HomeWorks RS232-connected Processor Units
-- Dimmers
-
-Supported in future updates:
-
-- Keypads
-- Keypad LEDs
+- HomeWorks RS232-connected Processor Units (**hwserialbridge**)
+- HomeWorks Ethernet-connected Processor Units (**hwtelnetbridge**)
+- Dimmers (**hwdimmer**)
+- Keypads, including their buttons and LEDs (**hwkeypad**)
 
 ### HomeWorks RS232 Discovery
 
 This binding supports active and passive discovery.
 It will detect dimmers as they are manually raised or lowered, or can be made to scan for configured dimmer modules.
+Keypads are detected when one of their buttons is pressed or an LED changes.
+Discovery uses the processor's `DL` level messages for dimmers, and the `KB` button and `KLS` LED messages for keypads.
+RPM, D48 and H48 dimmers have five-field addresses (for example `[01:01:03:02:04]`), while RF dimmers, GRAFIK Eye zones and Wallbox Power Module (WPM) zones have four-field addresses (for example `[01:08:01:54]` for an RF dimmer).
+On a Series 8 processor, QED shades have been seen to report `DL` messages with four-field addresses too (for example `[01:04:2:12]`), so address length alone cannot distinguish them from lighting zones.
+Shades are not supported yet.
+Addresses on links 4 to 6 with four fields and a last field above 8 can only be QED shades, because GRAFIK Eye and WPM zones have outputs 1 to 8 and 1 to 6, so these are not discovered.
+Shades with a last field of 8 or less cannot be told apart from lighting zones, so ignore any Inbox entries that correspond to shades in your installation.
 
 ### HomeWorks RS232 Thing Configuration
 
@@ -891,6 +907,159 @@ Dimmers have one required parameter ``address`` that specifies the device addres
 ```java
 lutron:hwdimmer:dimmer1 [address="[01:01:03:02:04]", fadeTime="1", defaultLevel="75"]
 ```
+
+### HomeWorks Telnet Bridge Thing Configuration
+
+The telnet bridge connects to the Ethernet port of the processor (Link 9 on an 8 Series processor), which presents the same command interface as the RS232 ports.
+After login, the only difference is the prompt, which is `LNET>` instead of `L232>`.
+This bridge is for that Ethernet port, which always asks for a login.
+It does not support a serial-to-Ethernet adapter connected to an RS232 port, because such a connection shows no login prompt for the bridge to wait for.
+
+Telnet access uses a login, which is defined in the HomeWorks Illumination software, on the Address Assignment page for Link 9 (Ethernet), in the Telnet Logins list.
+A processor accepts up to 4 logins.
+Using a login dedicated to openHAB is recommended, because the monitoring and suppress options of that page belong to the login.
+
+The login can limit the messages the processor sends, using its Monitor options (Dimmer Levels, Keypad Buttons, Keypad LEDs, GRAFIK Eye Scenes, Timed Events) and Suppress options (Prompt, Replies, Bad Commands).
+**Leave Suppress Replies unchecked for the openHAB login.**
+The bridge relies on the processor's reply to its heartbeat command to detect a lost connection.
+At the next heartbeat after 150 seconds without receiving data, including immediately after login, the bridge reports a communication error and schedules a reconnect.
+The error asks you to check both the network connection and the Suppress Replies setting, because silence alone cannot distinguish them.
+Monitoring messages do not establish that command replies are enabled; with replies suppressed, a quiet system can repeatedly disconnect and reconnect.
+When the bridge connects, it sends `PROMPTOFF`, `KBMON`, `KLMON`, `GSMOFF` and `DLMON`, which are the same commands the RS232 bridge sends.
+The bridge uses dimmer level, keypad button and keypad LED messages.
+
+These settings are described in the HomeWorks Illumination help, in the Address Assignment topic (Link 9, Login/Driver).
+The device address formats are described in its RS232 command reference, in the Device Address Formatting topic.
+
+The telnet bridge has the following configuration parameters:
+
+| Parameter    | Required   | Default   | Description                                                                            |
+| ------------ | ---------- | --------- | -------------------------------------------------------------------------------------- |
+| ipAddress    | Yes        |           | The IP address or host name of the processor. The processor default is 192.168.250.1   |
+| port         | No         | 23        | The telnet port of the processor                                                       |
+| user         | No         |           | The telnet login name                                                                  |
+| password     | No         |           | The password of the login                                                              |
+| reconnect    | No         | 5         | Minutes to wait between connection attempts                                            |
+
+If the processor asks for a login and `user` is not set, or it rejects the login, the bridge goes offline with a configuration error and does not retry.
+The processor ends a telnet session after three failed login attempts.
+Other connection problems are retried every `reconnect` minutes.
+The bridge waits up to 10 seconds for a successful login or an explicit command prompt before sending startup commands.
+A silent processor causes a communication error and a retry; silence is never treated as a successful login.
+When nothing has been received for a minute, the bridge asks the processor for its O/S revision (`OSREV`), a read-only query, and it reconnects if nothing at all has been received for 150 seconds.
+This detects a connection lost without notice, such as a network outage.
+The password is never written to the log.
+
+```java
+lutron:hwtelnetbridge:home [ ipAddress="192.168.1.169", user="openhab", password="secret" ]
+```
+
+Dimmers work the same way with both bridges.
+Dimmer addresses depend on the device type, as described in the discovery section above.
+An address can be written in any format the processor accepts, such as `1:1:3:2:4` or `1.1.3.2.4`; the binding converts it to the form the processor reports.
+Each dimmer asks the processor for its level whenever the bridge goes online, including after a reconnect.
+
+### HomeWorks Keypads
+
+A keypad has one required parameter ``address``, and one optional parameter ``model``.
+Keypads (and other devices that share their address space, such as CCIs and TEL-9 interfaces) have three-field addresses on links 4 to 6 (for example `[01:04:02]`), and RF keypads have four fields (for example `[01:08:02:01]`).
+The processor numbers the buttons of every keypad 1 to 24, and the ``model`` decides which of them get channels.
+The default, `GENERIC`, gives the Thing all 24 buttons and LEDs; channels for buttons or LEDs that the keypad does not have never receive events.
+The processor does not tell the binding which model a keypad is, so discovered keypads use `GENERIC`.
+Set ``model`` to the keypad's model number to get only the channels it has:
+
+| Model                                                                        | Buttons                       | LEDs                |
+|------------------------------------------------------------------------------|-------------------------------|---------------------|
+| `HWI-KP5`, `HWI-KP5-DN`, `HWI-KP5-DW`, `HWI-4SE-M`, `HWI-4SE-IR`, `HWI-5S-M` | 1-5, 23, 24                   | 1-5                 |
+| `HWI-KP10`                                                                   | 1-10, 23, 24                  | 1-10                |
+| `HWI-KP15`                                                                   | 1-15, 23, 24                  | 1-15                |
+| `HWI-8SE-M`, `HWI-8SE-IR`                                                    | 1-9, 23, 24                   | 1-9                 |
+| `HWI-KP-LB6`                                                                 | 1, 3, 5, 6, 8, 10             | same as the buttons |
+| `HWI-KP-LB9`                                                                 | 1, 3, 5, 6, 8, 10, 11, 13, 15 | same as the buttons |
+| `HWI-2B`                                                                     | 23, 24                        | 23, 24              |
+| `HWI-2SE`                                                                    | 3, 4                          | 3, 4                |
+| `HWI-5S-IR`, `HWI-5S-NM`                                                     | 1-5                           | 1-5                 |
+| `ST-4S`                                                                      | 1-4, 6, 23, 24                | 1-4, 6              |
+
+The button numbers are those of the Keypad Button Numbering topic in the HomeWorks Illumination help.
+That topic does not cover seeTouch keypads (models starting with `ST-`).
+seeTouch keypads report their buttons by position, with 23 for the lower and 24 for the raise button; the buttons of `ST-4S` were confirmed on a processor, and other seeTouch models use `GENERIC` for now.
+The insert style and color in a full seeTouch model number, such as `-NI-WH` in `ST-4S-NI-WH`, do not change the buttons.
+
+```java
+lutron:hwkeypad:keypad1 (lutron:hwtelnetbridge:home) [ address="[01:04:02]", model="HWI-KP10" ]
+```
+
+| Channel    | Type    | Description                                                                            |
+|------------|---------|----------------------------------------------------------------------------------------|
+| button1-24 | Trigger | Fires `PRESSED`, `RELEASED`, `LONG_PRESSED` and `DOUBLE_PRESSED` events for the button |
+| led1-24    | String  | State of the LED of the button: `OFF`, `ON`, `FLASH1` or `FLASH2`                      |
+| press      | String  | Send a button number (1-24) to simulate a press and release of that button             |
+
+Only the buttons and LEDs of the configured model have channels.
+
+The processor reports what the keypad does, and the binding passes it on unchanged.
+A button that is held sends `PRESSED`, `LONG_PRESSED` and `RELEASED`, and a double tap sends `PRESSED`, `RELEASED`, `DOUBLE_PRESSED` and `RELEASED`.
+
+LED states are read from the processor when the Thing starts and whenever the bridge comes online, and they follow every change afterwards.
+Sending a state to an LED channel sets the LED.
+The processor ignores this for an LED that is programmed to follow a scene or a load; use the `press` channel to run the keypad's programming instead.
+
+```java
+String Keypad1_Led3 "Keypad LED 3" { channel="lutron:hwkeypad:keypad1:led3" }
+```
+
+```javascript
+rule "Keypad button 3 pressed"
+when
+    Channel "lutron:hwkeypad:keypad1:button3" triggered PRESSED
+then
+    logInfo("keypad", "Button 3 pressed")
+end
+```
+
+Dimmers that report taps on their switch (H48 and RF dimmers, but not D48) have a ``tap`` trigger channel with the same events.
+Existing dimmer Things get the channel when the binding is updated.
+
+### HomeWorks Console Commands
+
+The console commands help to see how a processor responds, for example when investigating problems or testing commands.
+They work with both HomeWorks bridges.
+
+| Command                                                    | Description                                                                                |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `lutron hw send <bridgeUID> <command>`                     | Sends a command and prints every message received for the next 2 seconds                   |
+| `lutron hw listen <bridgeUID> [seconds]`                   | Prints every message the processor sends, for 30 seconds by default (at most 600)          |
+
+The commands are sent to the processor as typed, so they can change the processor, in the same way as using a terminal.
+Messages are printed after `<`, and commands after `>`.
+For example, to watch keypad presses:
+
+```text
+openhab> lutron hw send lutron:hwtelnetbridge:home KBMON
+> KBMON
+< Keypad button monitoring enabled
+Done.
+openhab> lutron hw listen lutron:hwtelnetbridge:home 20
+Listening to lutron:hwtelnetbridge:home for 20 seconds...
+< KBP, [01:05:25],  1
+< KBR, [01:05:25],  1
+Done.
+```
+
+Monitoring that is turned on or off from the console stays that way until the bridge reconnects.
+The bridge itself sends `KBMON` and `KLMON` when it connects.
+
+### HomeWorks Logging
+
+To see what the bridge sends to and receives from the processor, set the log level of the HomeWorks classes to `DEBUG`:
+
+```text
+log:set DEBUG org.openhab.binding.lutron.internal.hw
+```
+
+At `DEBUG` the log shows connection and login events (not the password), each command sent and each message received.
+At `TRACE` the telnet bridge also logs the raw data received, which includes prompts.
 
 ### HomeWorks RS232 Channels
 
